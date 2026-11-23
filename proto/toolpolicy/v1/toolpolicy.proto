@@ -95,6 +95,11 @@ message VerifyToolCallsResponse {
   Decision decision = 3;
   // Why the tool calls were not approved; returned to the worker.
   string reason = 2;
+  // Optional: the id of the policy rule that decided, for the audit log.
+  string rule = 4;
+  // Optional: a digest of the policy the decision was made under, for the
+  // audit log.
+  string policy_hash = 5;
 }
 
 // Decision is a verifier's verdict on a request's tool calls.
@@ -105,7 +110,8 @@ enum Decision {
   // The tool calls may be forwarded upstream.
   DECISION_APPROVED = 1;
   // The tool calls are not allowed. The proxy rejects the workflow task with
-  // PermissionDenied.
+  // PermissionDenied, or, with TEMPORAL_PROXY_DENIAL_TASK_QUEUE set, fails a
+  // denied activity in the workflow as a PolicyDenied activity failure.
   DECISION_DENIED = 2;
   // The tool calls need a human's approval. The proxy currently treats this
   // like DECISION_DENIED, with a "pending human review" reason; approving

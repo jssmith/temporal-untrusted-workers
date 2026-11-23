@@ -168,6 +168,8 @@ All configuration is via environment variables (`internal/config/config.go`).
 | `TEMPORAL_PROXY_TOOL_VERIFIER_INPUT_INCLUDE` | `*` | Comma-separated `<kind>:<glob>` patterns of input events to send. |
 | `TEMPORAL_PROXY_TOOL_VERIFIER_INPUT_EXCLUDE` | — | Comma-separated `<kind>:<glob>` patterns of input events to drop. |
 | `TEMPORAL_PROXY_TOOL_VERIFIER_INPUT_MAX_RUNS` | `10000` | Runs whose recording progress the local backend remembers. |
+| `TEMPORAL_PROXY_ESCALATION_ADDR` | — | Address (`host:port` or `unix:<path>`) of the unauthenticated control-plane API: the [audit log](#audit-log) and, in `nexus` mode, the decisions that hold escalated calls for a human. See [Escalation](#escalation). |
+| `TEMPORAL_PROXY_DENIAL_TASK_QUEUE` | — | Task queue that only the proxy polls. Setting it makes a denied activity call fail in the workflow as `PolicyDenied` instead of rejecting the task. See [Denied calls](#denied-calls). |
 
 ---
 
@@ -246,8 +248,8 @@ from it lives in `gen/toolpolicy/v1`; run `make generate` after changing the pro
 | `decision` | The proxy |
 |------------|-----------|
 | `DECISION_APPROVED` | forwards the workflow task |
-| `DECISION_DENIED` | rejects it with `PermissionDenied` and the reason |
-| `DECISION_ESCALATE` | needs human approval. Currently treated like `DECISION_DENIED`, with a `pending human review: …` reason. Approving escalated calls is up to the verifier, for example by answering `DECISION_APPROVED` when the worker retries the task. |
+| `DECISION_DENIED` | rejects it with `PermissionDenied` and the reason; with `TEMPORAL_PROXY_DENIAL_TASK_QUEUE` set, a denied activity fails in the workflow as `PolicyDenied` instead (see [Denied calls](#denied-calls)) |
+| `DECISION_ESCALATE` | needs human approval. By default treated like `DECISION_DENIED`, with a `pending human review: …` reason. With `TEMPORAL_PROXY_ESCALATION_ADDR` set, the task is held open instead. See [Escalation](#escalation). |
 | `DECISION_RETRY_LATER` | the verifier can't decide right now (rate limit, a dependency is down). Rejected with `Unavailable`, like a verifier outage. |
 | `DECISION_UNSPECIFIED`, an unknown value, or an empty response | denied |
 
@@ -256,6 +258,83 @@ task's normal timeout.
 
 - The proxy **fails closed**. A failed operation, a malformed result, or no result within
   `TEMPORAL_PROXY_TOOL_VERIFIER_TIMEOUT` rejects the call with `Unavailable`, and the worker retries.
+
+### Escalation
+
+With `TEMPORAL_PROXY_ESCALATION_ADDR` set (`host:port` or `unix:<path>`), a `DECISION_ESCALATE` no longer
+denies the task. The proxy records a pending decision, keyed by the workflow run (namespace, workflow ID,
+run ID) and the call (a digest of the tool-call names and parameters), and answers the worker with
+`Unavailable`, so it retries the task later. While the decision is pending, retries get `Unavailable`
+without asking the verifier again.
+
+A human resolves the decision on that address. It is unauthenticated: bind it to loopback or a Unix
+socket reachable only by the control plane.
+
+```
+GET  /decisions[?state=pending]
+POST /decisions/{id}      {"decision": "approve" | "deny", "reason": "...", "reviewer": "..."}
+```
+
+- **Approve**: the retried task passes, and the same call in that run is never sent to the verifier again.
+- **Deny**: the call is denied like a verifier denial (`denied by <reviewer>: …`) and stays denied: a
+  `PolicyDenied` activity failure with `TEMPORAL_PROXY_DENIAL_TASK_QUEUE` set, otherwise `PermissionDenied`.
+
+`reviewer` is optional; it names the person in the decision (`resolvedBy`) and the audit log.
+
+Decisions are kept in the proxy's memory and lost on restart, after which the next retry escalates
+afresh. `toolpolicy.Escalations` implements this.
+
+### Denied calls
+
+By default a denied call rejects the whole workflow task, and the worker retries it forever. With
+`TEMPORAL_PROXY_DENIAL_TASK_QUEUE` set, a denied **activity** call is an ordinary failure the workflow
+can handle instead:
+
+- The proxy rewrites the denied `ScheduleActivityTask` command before forwarding the task: it targets
+  the denial queue, has a single attempt, and carries the denial in its `temporal-proxy-policy-denial`
+  header. Its activity type, ID and input are unchanged, so the workflow's history replays (SDKs match
+  a scheduled activity by ID and type, not task queue). The call never reaches its own task queue.
+- The proxy polls the denial queue itself, with its upstream credentials, and fails each activity with
+  a non-retryable `ApplicationFailure` of type `PolicyDenied`. Its details are the denial as JSON:
+  `tool`, `target`, `verdict` (`denied`, or `rejected` by a reviewer), `decided_by`, `rule`, `message`,
+  `policy_hash`, `decision_id`. Workers can't poll the queue (no identity includes it), and a command
+  that targets it directly is rejected.
+- When several calls of one task are denied together, the proxy asks the verifier about each on its
+  own and diverts only the denied ones.
+
+Denied Nexus operations still reject the task.
+
+### Audit log
+
+The control-plane API also serves the proxy's decisions as an append-only feed, kept in memory (the
+latest 2000 records):
+
+```
+GET /audit?since=<seq>    {"records": [...], "next": <seq>}
+```
+
+`records` are those with `seq` greater than `since` (default 0), oldest first, at most 500; pass
+`next` as the following `since`. Each record:
+
+| Field | Meaning |
+|-------|---------|
+| `seq`, `time` | position in the log; RFC 3339 UTC time |
+| `namespace`, `workflow_id`, `run_id` | the run the record is about |
+| `kind` | `activity`, `nexus` or `rpc` |
+| `name` | activity type, Nexus `<service>/<operation>`, or RPC method |
+| `target` | task queue or Nexus endpoint (may be empty) |
+| `args_summary` | the call's arguments, shortened |
+| `verdict` | `allowed`, `denied`, `escalated`, `approved` or `rejected` |
+| `decided_by` | `verifier`, `proxy-allowlist`, `reviewer` or `stored-decision` |
+| `rule`, `message` | the rule and reason reported by whoever decided |
+| `policy_hash` | the policy digest the verifier reported (only on verifier decisions) |
+| `decision_id` | the escalation, if the record concerns one |
+
+It records each tool-call verdict, each escalation once (not every retry while it is pending), each
+reviewer answer, each retry answered by a stored decision, and refused non-poll RPCs (for example a
+worker's `StartWorkflowExecution`). Polls and other allowed worker RPCs are not recorded. A refused
+RPC names no run of its own; it is attributed to the run of the last activity task the same worker
+identity was handed, and the run the request asked about is in `args_summary`.
 
 ### Input events
 

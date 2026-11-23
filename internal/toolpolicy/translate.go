@@ -42,13 +42,16 @@ const (
 // Activities on taskQueue and all other commands are not tool calls.
 func FromCommands(commands []*commandpb.Command, taskQueue string) []Call {
 	var calls []Call
-	for _, cmd := range commands {
+	for i, cmd := range commands {
 		switch attr := cmd.GetAttributes().(type) {
 		case *commandpb.Command_ScheduleNexusOperationCommandAttributes:
 			a := attr.ScheduleNexusOperationCommandAttributes
 			call := Call{
-				Kind: KindNexusOperation,
-				Name: a.GetEndpoint() + "/" + a.GetService() + "/" + a.GetOperation(),
+				Kind:         KindNexusOperation,
+				Name:         a.GetEndpoint() + "/" + a.GetService() + "/" + a.GetOperation(),
+				Type:         a.GetService() + "/" + a.GetOperation(),
+				Endpoint:     a.GetEndpoint(),
+				CommandIndex: i,
 			}
 			if a.GetInput() != nil {
 				call.addParameter(a.GetInput())
@@ -63,7 +66,9 @@ func FromCommands(commands []*commandpb.Command, taskQueue string) []Call {
 			call := Call{
 				Kind:            KindActivity,
 				Name:            target + "/" + a.GetActivityType().GetName(),
+				Type:            a.GetActivityType().GetName(),
 				TargetTaskQueue: target,
+				CommandIndex:    i,
 			}
 			for _, p := range a.GetInput().GetPayloads() {
 				call.addParameter(p)

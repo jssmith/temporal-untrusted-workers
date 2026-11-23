@@ -18,6 +18,7 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 
 	toolpolicypb "github.com/02strich/temporal-untrusted-workers/gen/toolpolicy/v1"
+	"github.com/02strich/temporal-untrusted-workers/internal/audit"
 	"github.com/02strich/temporal-untrusted-workers/internal/inputevents"
 )
 
@@ -37,7 +38,8 @@ const (
 // asynchronously within Timeout) with a toolpolicypb.VerifyToolCallsResponse
 // payload. Only decision=DECISION_APPROVED allows the call: DENIED, ESCALATE
 // and unspecified or unknown decisions deny it (ESCALATE with a "pending human
-// review" reason), and RETRY_LATER is reported as Unavailable. A failed
+// review" reason, marked Escalated so that Escalations can hold the task open
+// for a human instead), and RETRY_LATER is reported as Unavailable. A failed
 // operation, a malformed result, or no result within Timeout makes the proxy
 // fail closed with Unavailable. A tool call whose parameters could not be
 // rendered (Call.Err) is denied without contacting the verifier.
@@ -57,21 +59,44 @@ type NexusVerifier struct {
 }
 
 func (v *NexusVerifier) Verify(ctx context.Context, req Request) error {
+	return v.VerifyOutcome(ctx, req).Err
+}
+
+// VerifyOutcome implements OutcomeVerifier: Verify, plus the rule, policy hash
+// and reason the verifier reported, for the audit log.
+func (v *NexusVerifier) VerifyOutcome(ctx context.Context, req Request) Outcome {
+	o := Outcome{DecidedBy: audit.DecidedByVerifier}
 	for _, call := range req.Calls {
 		if call.Err != nil {
-			return DeniedError{Reason: call.Err.Error()}
+			o.Reason = call.Err.Error()
+			o.Err = DeniedError{Reason: o.Reason}
+			return o
 		}
 	}
 
 	input, err := encodeVerifyRequest(req)
 	if err != nil {
-		return UnavailableError{Err: err}
+		o.Err = UnavailableError{Err: err}
+		return o
 	}
 	result, err := v.run(ctx, v.VerifyOperation, input)
 	if err != nil {
-		return err
+		o.Err = err
+		return o
 	}
-	return decodeVerifyResponse(result)
+	resp, err := decodeVerifyResponse(result)
+	if err != nil {
+		o.Err = err
+		return o
+	}
+	o.Rule, o.PolicyHash, o.Reason = resp.GetRule(), resp.GetPolicyHash(), resp.GetReason()
+	o.Err = decisionError(resp.GetDecision(), resp.GetReason())
+	var denied DeniedError
+	if errors.As(o.Err, &denied) {
+		denied.Rule, denied.PolicyHash = o.Rule, o.PolicyHash
+		o.Err = denied
+	}
+	return o
 }
 
 // RecordInputEvents sends a batch of input events for the caller's run to the
@@ -239,9 +264,9 @@ func encodeVerifyRequest(req Request) (*commonpb.Payload, error) {
 	return jsonProtoPayload(wire, &toolpolicypb.VerifyToolCallsRequest{})
 }
 
-func decodeVerifyResponse(result *commonpb.Payload) error {
+func decodeVerifyResponse(result *commonpb.Payload) (*toolpolicypb.VerifyToolCallsResponse, error) {
 	if result == nil {
-		return UnavailableError{Err: errors.New("nexus operation returned no result")}
+		return nil, UnavailableError{Err: errors.New("nexus operation returned no result")}
 	}
 	var out toolpolicypb.VerifyToolCallsResponse
 	var err error
@@ -255,9 +280,9 @@ func decodeVerifyResponse(result *commonpb.Payload) error {
 		err = protojson.UnmarshalOptions{DiscardUnknown: true}.Unmarshal(result.GetData(), &out)
 	}
 	if err != nil {
-		return UnavailableError{Err: fmt.Errorf("decoding verifier result: %w", err)}
+		return nil, UnavailableError{Err: fmt.Errorf("decoding verifier result: %w", err)}
 	}
-	return decisionError(out.GetDecision(), out.GetReason())
+	return &out, nil
 }
 
 // decisionError maps a verifier decision to the Verify result. Only
@@ -271,7 +296,7 @@ func decisionError(decision toolpolicypb.Decision, reason string) error {
 		if reason == "" {
 			reason = "escalated by tool verifier"
 		}
-		return DeniedError{Reason: "pending human review: " + reason}
+		return DeniedError{Reason: "pending human review: " + reason, Escalated: true}
 	case toolpolicypb.Decision_DECISION_RETRY_LATER:
 		if reason == "" {
 			reason = "no reason given"

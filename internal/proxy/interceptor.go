@@ -44,9 +44,13 @@ func IdentityFromContext(ctx context.Context) (auth.Identity, bool) {
 // workflow task are recorded with the verifier before the task is handed to
 // the worker. It must run before any handler - registering it via
 // grpc.UnaryInterceptor on the server that hosts proxy.Server guarantees that.
-func NewInterceptor(authenticator auth.Authenticator, cache tokencache.Store, verifier toolpolicy.Verifier, inputs *Inputs) grpc.UnaryServerInterceptor {
+func NewInterceptor(authenticator auth.Authenticator, cache tokencache.Store, verifier toolpolicy.Verifier, inputs *Inputs, opts ...Option) grpc.UnaryServerInterceptor {
 	if verifier == nil {
 		verifier = toolpolicy.Default{}
+	}
+	var o options
+	for _, opt := range opts {
+		opt(&o)
 	}
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 		rpcName := rpcNameFromFullMethod(info.FullMethod)
@@ -54,7 +58,9 @@ func NewInterceptor(authenticator auth.Authenticator, cache tokencache.Store, ve
 		policy, allowed := rpcpolicy.Allowed[rpcName]
 		if !allowed {
 			slog.Warn("access denied: rpc not permitted through proxy", "rpc", rpcName)
-			return nil, status.Errorf(codes.PermissionDenied, "access denied: rpc %q is not permitted through this proxy", rpcName)
+			err := status.Errorf(codes.PermissionDenied, "access denied: rpc %q is not permitted through this proxy", rpcName)
+			o.recordRPCDenied(ctx, authenticator, req, rpcName, auth.Identity{}, status.Convert(err).Message())
+			return nil, err
 		}
 
 		apiKey, err := extractAPIKey(ctx)
@@ -74,11 +80,24 @@ func NewInterceptor(authenticator auth.Authenticator, cache tokencache.Store, ve
 			return nil, status.Error(codes.Internal, "proxy: request does not implement proto.Message")
 		}
 
-		scopedTaskQueue, err := authorizeRequest(ctx, protoReq, rpcName, policy, identity, cache, verifier)
+		scopedTaskQueue, err := authorizeRequest(ctx, protoReq, rpcName, policy, identity, cache, verifier, o)
 		if err != nil {
 			slog.Warn("access denied", "rpc", rpcName, "subject", identity.Subject, "reason", err.Error())
-			return nil, grpcErrorForAuthorizationError(err)
+			grpcErr := grpcErrorForAuthorizationError(err)
+			var denied toolpolicy.DeniedError
+			// Tool-call verdicts are recorded per call; polls are noise.
+			if status.Code(grpcErr) == codes.PermissionDenied && policy.Category != rpcpolicy.CategoryPoll && !errors.As(err, &denied) {
+				o.recordRPCDenied(ctx, nil, req, rpcName, identity, status.Convert(grpcErr).Message())
+			}
+			return nil, grpcErr
 		}
+
+		slog.Info("access allowed",
+			"rpc", rpcName,
+			"subject", identity.Subject,
+			"namespace", identity.Namespace,
+			"task_queue", scopedTaskQueue,
+		)
 
 		ctx = context.WithValue(ctx, identityContextKey{}, identity)
 
@@ -94,6 +113,17 @@ func NewInterceptor(authenticator auth.Authenticator, cache tokencache.Store, ve
 				if err := cache.Delete(ctx, token); err != nil {
 					slog.Warn("token cache delete failed after successful terminal RPC", "rpc", rpcName, "subject", identity.Subject, "error", err)
 				}
+			}
+		}
+		switch r := resp.(type) {
+		case *workflowservice.PollActivityTaskQueueResponse:
+			if len(r.GetTaskToken()) > 0 {
+				o.runs.handedOut(identity.Subject, run{r.GetWorkflowExecution().GetWorkflowId(), r.GetWorkflowExecution().GetRunId()})
+			}
+		case *workflowservice.RespondWorkflowTaskCompletedResponse:
+			// Eagerly dispatched activities arrive here instead of via a poll.
+			for _, at := range r.GetActivityTasks() {
+				o.runs.handedOut(identity.Subject, run{at.GetWorkflowExecution().GetWorkflowId(), at.GetWorkflowExecution().GetRunId()})
 			}
 		}
 		if inputs != nil {
@@ -168,6 +198,12 @@ func grpcErrorForAuthorizationError(err error) error {
 	if errors.As(err, &cacheErr) {
 		return status.Error(codes.Unavailable, "token cache unavailable")
 	}
+	var pending toolpolicy.PendingError
+	if errors.As(err, &pending) {
+		// Unavailable is how a worker is told to retry the task later; the
+		// message tells an operator it is waiting for a human.
+		return status.Errorf(codes.Unavailable, "awaiting human approval: %s", pending.Reason)
+	}
 	var verifierErr toolpolicy.UnavailableError
 	if errors.As(err, &verifierErr) {
 		return status.Error(codes.Unavailable, "tool verifier unavailable")
@@ -216,7 +252,7 @@ func extractAPIKey(ctx context.Context) (string, error) {
 // tool calls leaving it (Nexus operations, activities on other task queues)
 // must be allowed by verifier. It returns the concrete task queue this request
 // is scoped to, when one is established.
-func authorizeRequest(ctx context.Context, req proto.Message, rpcName string, policy rpcpolicy.Policy, identity auth.Identity, cache tokencache.Store, verifier toolpolicy.Verifier) (string, error) {
+func authorizeRequest(ctx context.Context, req proto.Message, rpcName string, policy rpcpolicy.Policy, identity auth.Identity, cache tokencache.Store, verifier toolpolicy.Verifier, o options) (string, error) {
 	switch policy.Category {
 	case rpcpolicy.CategoryPoll:
 		ns, _ := scope.RequestNamespace(req)
@@ -275,15 +311,13 @@ func authorizeRequest(ctx context.Context, req proto.Message, rpcName string, po
 				// Only pay for a verifier round trip when work leaves the
 				// task queue.
 				if calls := toolpolicy.FromCommands(r.GetCommands(), entry.TaskQueue); len(calls) > 0 {
-					if err := verifier.Verify(ctx, toolpolicy.Request{
-						Caller: toolpolicy.Caller{
-							Identity:   identity,
-							TaskQueue:  entry.TaskQueue,
-							WorkflowID: entry.WorkflowID,
-							RunID:      entry.RunID,
-						},
-						Calls: calls,
-					}); err != nil {
+					caller := toolpolicy.Caller{
+						Identity:   identity,
+						TaskQueue:  entry.TaskQueue,
+						WorkflowID: entry.WorkflowID,
+						RunID:      entry.RunID,
+					}
+					if err := o.verifyToolCalls(ctx, verifier, caller, calls, r.GetCommands()); err != nil {
 						return "", err
 					}
 				}

@@ -77,7 +77,8 @@ const (
 	// The tool calls may be forwarded upstream.
 	Decision_DECISION_APPROVED Decision = 1
 	// The tool calls are not allowed. The proxy rejects the workflow task with
-	// PermissionDenied.
+	// PermissionDenied, or, with TEMPORAL_PROXY_DENIAL_TASK_QUEUE set, fails a
+	// denied activity in the workflow as a PolicyDenied activity failure.
 	Decision_DECISION_DENIED Decision = 2
 	// The tool calls need a human's approval. The proxy currently treats this
 	// like DECISION_DENIED, with a "pending human review" reason; approving
@@ -403,7 +404,12 @@ type VerifyToolCallsResponse struct {
 	// task; the worker retries it on the task's normal timeout.
 	Decision Decision `protobuf:"varint,3,opt,name=decision,proto3,enum=temporal_untrusted_workers.toolpolicy.v1.Decision" json:"decision,omitempty"`
 	// Why the tool calls were not approved; returned to the worker.
-	Reason        string `protobuf:"bytes,2,opt,name=reason,proto3" json:"reason,omitempty"`
+	Reason string `protobuf:"bytes,2,opt,name=reason,proto3" json:"reason,omitempty"`
+	// Optional: the id of the policy rule that decided, for the audit log.
+	Rule string `protobuf:"bytes,4,opt,name=rule,proto3" json:"rule,omitempty"`
+	// Optional: a digest of the policy the decision was made under, for the
+	// audit log.
+	PolicyHash    string `protobuf:"bytes,5,opt,name=policy_hash,json=policyHash,proto3" json:"policy_hash,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -448,6 +454,20 @@ func (x *VerifyToolCallsResponse) GetDecision() Decision {
 func (x *VerifyToolCallsResponse) GetReason() string {
 	if x != nil {
 		return x.Reason
+	}
+	return ""
+}
+
+func (x *VerifyToolCallsResponse) GetRule() string {
+	if x != nil {
+		return x.Rule
+	}
+	return ""
+}
+
+func (x *VerifyToolCallsResponse) GetPolicyHash() string {
+	if x != nil {
+		return x.PolicyHash
 	}
 	return ""
 }
@@ -666,10 +686,13 @@ const file_toolpolicy_v1_toolpolicy_proto_rawDesc = "" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x124\n" +
 	"\n" +
 	"parameters\x18\x02 \x03(\v2\x14.google.protobuf.AnyR\n" +
-	"parameters\"\x90\x01\n" +
+	"parameters\"\xc5\x01\n" +
 	"\x17VerifyToolCallsResponse\x12N\n" +
 	"\bdecision\x18\x03 \x01(\x0e22.temporal_untrusted_workers.toolpolicy.v1.DecisionR\bdecision\x12\x16\n" +
-	"\x06reason\x18\x02 \x01(\tR\x06reasonJ\x04\b\x01\x10\x02R\aallowed\"\xe0\x01\n" +
+	"\x06reason\x18\x02 \x01(\tR\x06reason\x12\x12\n" +
+	"\x04rule\x18\x04 \x01(\tR\x04rule\x12\x1f\n" +
+	"\vpolicy_hash\x18\x05 \x01(\tR\n" +
+	"policyHashJ\x04\b\x01\x10\x02R\aallowed\"\xe0\x01\n" +
 	"\x18RecordInputEventsRequest\x12H\n" +
 	"\x06caller\x18\x01 \x01(\v20.temporal_untrusted_workers.toolpolicy.v1.CallerR\x06caller\x12L\n" +
 	"\x06events\x18\x02 \x03(\v24.temporal_untrusted_workers.toolpolicy.v1.InputEventR\x06events\x12,\n" +

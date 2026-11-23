@@ -7,6 +7,7 @@ import (
 	"errors"
 	"log/slog"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -1152,6 +1153,59 @@ func TestInterceptor_VerifierUnavailableFailsClosed(t *testing.T) {
 	}
 	if status.Code(err) != codes.Unavailable {
 		t.Fatalf("expected Unavailable, got %v", err)
+	}
+}
+
+// With Escalations in front of the verifier, an escalated call holds the
+// workflow task open: Unavailable (the worker retries) until a human resolves
+// it, then the retried task passes, or is denied.
+func TestInterceptor_EscalationWaitsThenResolves(t *testing.T) {
+	for _, approve := range []bool{true, false} {
+		inner := &fakeVerifier{err: toolpolicy.DeniedError{Reason: "pending human review: sensitive table", Escalated: true}}
+		escalations := &toolpolicy.Escalations{Inner: inner}
+
+		for range 2 {
+			err, called := completeWorkflowTask(t, escalations, scheduleActivity("trusted-tools"))
+			if called || status.Code(err) != codes.Unavailable {
+				t.Fatalf("pending escalation must be Unavailable, called=%v err=%v", called, err)
+			}
+			if got := status.Convert(err).Message(); !strings.Contains(got, "awaiting human approval") || !strings.Contains(got, "sensitive table") {
+				t.Fatalf("unexpected message %q", got)
+			}
+		}
+
+		pending := escalations.Decisions(true)
+		if len(pending) != 1 || pending[0].WorkflowID != "wf-1" || pending[0].Namespace != "ns" {
+			t.Fatalf("unexpected pending decisions: %+v", pending)
+		}
+		if err := escalations.Resolve(pending[0].ID, approve, "no"); err != nil {
+			t.Fatalf("Resolve: %v", err)
+		}
+
+		err, called := completeWorkflowTask(t, escalations, scheduleActivity("trusted-tools"))
+		if approve {
+			if !called || err != nil {
+				t.Fatalf("approved call must pass, called=%v err=%v", called, err)
+			}
+		} else {
+			if called || status.Code(err) != codes.PermissionDenied {
+				t.Fatalf("denied call must be PermissionDenied, called=%v err=%v", called, err)
+			}
+			if got := status.Convert(err).Message(); got != "access denied: denied by human reviewer: no" {
+				t.Fatalf("unexpected message %q", got)
+			}
+		}
+		if len(inner.reqs) != 1 {
+			t.Fatalf("verifier must be asked once, got %d", len(inner.reqs))
+		}
+	}
+}
+
+// Without Escalations an escalation stays an ordinary denial.
+func TestInterceptor_EscalationDeniedWithoutEscalations(t *testing.T) {
+	err, called := completeWorkflowTask(t, &fakeVerifier{err: toolpolicy.DeniedError{Reason: "pending human review: x", Escalated: true}}, scheduleNexus())
+	if called || status.Code(err) != codes.PermissionDenied {
+		t.Fatalf("expected PermissionDenied, called=%v err=%v", called, err)
 	}
 }
 

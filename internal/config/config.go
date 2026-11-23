@@ -96,6 +96,19 @@ type ToolVerifierConfig struct {
 	// InputMaxRuns bounds the runs whose recording progress the local
 	// backend remembers.
 	InputMaxRuns int
+
+	// EscalationAddr, when set, serves the proxy's control-plane HTTP API on
+	// this address (host:port, or unix:<path>): the audit log (GET /audit)
+	// and, when Mode == ToolVerifierNexus, the pending human decisions that
+	// DECISION_ESCALATE then becomes (see toolpolicy.Escalations). Empty
+	// keeps escalations denied.
+	EscalationAddr string
+
+	// DenialTaskQueue, when set, makes a denied activity call fail in the
+	// workflow as a PolicyDenied activity failure: the command is diverted
+	// to this task queue, which only the proxy polls (see proxy.Denials).
+	// Empty keeps rejecting the workflow task.
+	DenialTaskQueue string
 }
 
 // Config is the fully validated proxy configuration.
@@ -162,6 +175,8 @@ func Load() (Config, error) {
 			NexusRecordOperation: getEnv("TEMPORAL_PROXY_TOOL_VERIFIER_NEXUS_RECORD_OPERATION", defaultToolVerifierNexusRecordOperation),
 			InputInclude:         getEnv("TEMPORAL_PROXY_TOOL_VERIFIER_INPUT_INCLUDE", "*"),
 			InputExclude:         os.Getenv("TEMPORAL_PROXY_TOOL_VERIFIER_INPUT_EXCLUDE"),
+			EscalationAddr:       os.Getenv("TEMPORAL_PROXY_ESCALATION_ADDR"),
+			DenialTaskQueue:      os.Getenv("TEMPORAL_PROXY_DENIAL_TASK_QUEUE"),
 		},
 		LogLevel: getEnv("TEMPORAL_PROXY_LOG_LEVEL", "info"),
 	}

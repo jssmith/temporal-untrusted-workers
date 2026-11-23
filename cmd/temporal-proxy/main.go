@@ -8,12 +8,15 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -21,6 +24,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 
+	"github.com/02strich/temporal-untrusted-workers/internal/audit"
 	"github.com/02strich/temporal-untrusted-workers/internal/auth"
 	"github.com/02strich/temporal-untrusted-workers/internal/config"
 	"github.com/02strich/temporal-untrusted-workers/internal/inputevents"
@@ -86,7 +90,40 @@ func run() error {
 		return fmt.Errorf("building tool verifier: %w", err)
 	}
 
-	serverOpts := []grpc.ServerOption{grpc.UnaryInterceptor(proxy.NewInterceptor(authenticator, cache, verifier, inputs))}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	var interceptorOpts []proxy.Option
+	if tv := cfg.ToolVerifier; tv.EscalationAddr != "" {
+		auditLog := audit.New(0)
+		interceptorOpts = append(interceptorOpts, proxy.WithAudit(auditLog))
+		api := http.NewServeMux()
+		api.Handle("/audit", auditLog.Handler())
+		if tv.Mode == config.ToolVerifierNexus {
+			escalations := &toolpolicy.Escalations{Inner: verifier, Audit: auditLog}
+			verifier = escalations
+			api.Handle("/decisions", escalations.Handler())
+			api.Handle("/decisions/", escalations.Handler())
+		}
+		stopEscalationAPI, err := serveEscalationAPI(tv.EscalationAddr, api)
+		if err != nil {
+			return fmt.Errorf("serving escalation API: %w", err)
+		}
+		defer stopEscalationAPI()
+	}
+	if tv := cfg.ToolVerifier; tv.DenialTaskQueue != "" {
+		denials := &proxy.Denials{TaskQueue: tv.DenialTaskQueue, Upstream: upstreamClient}
+		var namespaces []string
+		if tv.NexusNamespace != "" {
+			namespaces = append(namespaces, tv.NexusNamespace)
+		}
+		// Serve the namespaces known up front at once, so activities diverted
+		// before a restart are failed too; others start on their first denial.
+		denials.Start(ctx, namespaces...)
+		interceptorOpts = append(interceptorOpts, proxy.WithDenials(denials))
+	}
+
+	serverOpts := []grpc.ServerOption{grpc.UnaryInterceptor(proxy.NewInterceptor(authenticator, cache, verifier, inputs, interceptorOpts...))}
 	if cfg.Downstream.TLSMode == config.TLSModeTLS {
 		creds, err := credentials.NewServerTLSFromFile(cfg.Downstream.CertFile, cfg.Downstream.KeyFile)
 		if err != nil {
@@ -98,13 +135,10 @@ func run() error {
 	grpcServer := grpc.NewServer(serverOpts...)
 	workflowservice.RegisterWorkflowServiceServer(grpcServer, &proxy.Server{Upstream: upstreamClient})
 
-	listener, err := net.Listen("tcp", cfg.Downstream.ListenAddr)
+	listener, err := listen(cfg.Downstream.ListenAddr)
 	if err != nil {
 		return fmt.Errorf("listening on %s: %w", cfg.Downstream.ListenAddr, err)
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 
 	serveErr := make(chan error, 1)
 	go func() {
@@ -120,6 +154,38 @@ func run() error {
 	case err := <-serveErr:
 		return err
 	}
+}
+
+// listen listens on addr: host:port, or unix:<path> for a Unix socket (a stale
+// socket file at the path is removed first).
+func listen(addr string) (net.Listener, error) {
+	network, address := "tcp", addr
+	if path, ok := strings.CutPrefix(addr, "unix:"); ok {
+		network, address = "unix", path
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return nil, fmt.Errorf("removing stale socket %s: %w", path, err)
+		}
+	}
+	return net.Listen(network, address)
+}
+
+// serveEscalationAPI serves handler - the control-plane API: the audit log and
+// the pending human decisions - on addr, and returns the function that stops it. It is separate
+// from the worker-facing listener because the API is unauthenticated: bind it
+// to loopback or a Unix socket the control plane can reach.
+func serveEscalationAPI(addr string, handler http.Handler) (func(), error) {
+	listener, err := listen(addr)
+	if err != nil {
+		return nil, err
+	}
+	srv := &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second}
+	go func() {
+		slog.Info("escalation API listening", "addr", addr)
+		if err := srv.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			slog.Error("escalation API stopped", "error", err)
+		}
+	}()
+	return func() { _ = srv.Close() }, nil
 }
 
 func configureLogging(level string) {

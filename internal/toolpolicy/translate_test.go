@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 
 	commandpb "go.temporal.io/api/command/v1"
@@ -226,5 +227,62 @@ func TestDefault(t *testing.T) {
 	}
 	if want := `activity "trusted-tools/SendEmail" targets task queue "trusted-tools", not authorized queue "queue-a"`; denied.Reason != want {
 		t.Fatalf("reason %q, want %q", denied.Reason, want)
+	}
+}
+
+func TestAuditRecordSummarizesArguments(t *testing.T) {
+	calls := FromCommands([]*commandpb.Command{{
+		Attributes: &commandpb.Command_ScheduleActivityTaskCommandAttributes{
+			ScheduleActivityTaskCommandAttributes: &commandpb.ScheduleActivityTaskCommandAttributes{
+				ActivityType: &commonpb.ActivityType{Name: "send_email"},
+				TaskQueue:    &taskqueuepb.TaskQueue{Name: "tools"},
+				Input: &commonpb.Payloads{Payloads: []*commonpb.Payload{{
+					Metadata: map[string][]byte{"encoding": []byte("json/plain")},
+					Data:     []byte(`{"body":"` + strings.Repeat("x", 300) + `","subject":"Hi","to":"a@b.example"}`),
+				}}},
+			},
+		},
+	}}, "guest")
+	r := AuditRecord(Caller{WorkflowID: "wf"}, calls[0])
+	want := "subject=Hi, to=a@b.example, body=" + strings.Repeat("x", 239) + "…"
+	if r.Kind != "activity" || r.Name != "send_email" || r.Target != "tools" || r.ArgsSummary != want {
+		t.Fatalf("unexpected record %+v", r)
+	}
+	if r.Subject != "a@b.example" {
+		t.Fatalf("subject %q, want the recipient", r.Subject)
+	}
+}
+
+func TestAuditRecordSummaryKeepsTheFromClause(t *testing.T) {
+	sql := "SELECT branch_id, region, quarter, deposit_volume, change_vs_prior FROM analytics.branch_deposits WHERE quarter = '2026Q3'"
+	param, _ := json.Marshal(map[string]string{"sql": sql})
+	r := AuditRecord(Caller{}, Call{Kind: KindActivity, Type: "run_query", TargetTaskQueue: "tools", Parameters: []json.RawMessage{param}})
+	if r.ArgsSummary != "sql="+sql {
+		t.Fatalf("summary %q cuts the query", r.ArgsSummary)
+	}
+	if r.Subject != "analytics.branch_deposits" || r.Target != "tools" {
+		t.Fatalf("subject %q target %q", r.Subject, r.Target)
+	}
+}
+
+func TestSubjectOf(t *testing.T) {
+	raw := func(s string) []json.RawMessage { return []json.RawMessage{json.RawMessage(s)} }
+	cases := []struct {
+		name   string
+		params []json.RawMessage
+		want   string
+	}{
+		{"tables of a join, once each", raw(`{"sql":"SELECT * FROM risk.loans l JOIN analytics.branches b ON b.id = l.b JOIN risk.loans x ON 1=1"}`), "risk.loans, analytics.branches"},
+		{"wrapped in an Any", raw(`{"@type":"type.googleapis.com/google.protobuf.Value","value":{"sql":"select 1 from t"}}`), "t"},
+		{"recipients from to and cc", raw(`{"to":["a@bank.example","b@bank.example"],"cc":"c@bank.example","body":"hi"}`), "a@bank.example, b@bank.example, c@bank.example"},
+		{"first plain field by name", raw(`{"zeta":"z","alpha":{"nested":true},"beta":42}`), "42"},
+		{"a plain parameter", raw(`"hello"`), "hello"},
+		{"nothing plain", raw(`{"rows":[[1,2]]}`), ""},
+		{"no parameters", nil, ""},
+	}
+	for _, c := range cases {
+		if got := subjectOf(c.params); got != c.want {
+			t.Errorf("%s: subject %q, want %q", c.name, got, c.want)
+		}
 	}
 }
