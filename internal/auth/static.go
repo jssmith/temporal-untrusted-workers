@@ -18,17 +18,20 @@ type staticKeyEntry struct {
 
 // authFileConfig is the JSON shape of the unified auth file. "keys" maps raw
 // API keys to their settings (used by StaticAuthenticator); "emails" maps
-// verified email addresses to the same settings (used by JWTAuthenticator).
-// Both sections are optional, and a deployment uses only the one that matches
-// its configured auth mode.
+// verified email addresses to the same settings (used by JWTAuthenticator);
+// "actors" maps Substrate actor subjects to the same settings (used by
+// SubstrateJWTAuthenticator). All sections are optional, and a deployment
+// uses only the ones that match its configured auth mode.
 //
 //	{
 //	  "keys":   {"wk_live_abc123...":        {"namespace": "default", "task_queues": ["my-task-queue"], "subject": "worker-fleet-a"}},
-//	  "emails": {"sa@project.iam.gserviceaccount.com": {"namespace": "default", "task_queues": ["my-task-queue"], "subject": "worker-fleet-a"}}
+//	  "emails": {"sa@project.iam.gserviceaccount.com": {"namespace": "default", "task_queues": ["my-task-queue"], "subject": "worker-fleet-a"}},
+//	  "actors": {"actor/my-atespace/sandbox-1": {"namespace": "default", "task_queues": ["sandbox-1"]}}
 //	}
 type authFileConfig struct {
 	Keys   map[string]staticKeyEntry `json:"keys"`
 	Emails map[string]staticKeyEntry `json:"emails"`
+	Actors map[string]staticKeyEntry `json:"actors"`
 }
 
 // loadAuthFile reads and parses the unified auth file at path.

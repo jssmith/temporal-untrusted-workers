@@ -204,3 +204,28 @@ func TestLoad_InvalidValkeyTLSMode(t *testing.T) {
 		}
 	})
 }
+
+func TestLoad_SubstrateJWTMode(t *testing.T) {
+	withEnv(t, map[string]string{
+		"TEMPORAL_PROXY_STATIC_AUTH_FILE": "/tmp/does-not-need-to-exist.json",
+		"TEMPORAL_PROXY_AUTH_MODE":        WorkerAuthModeSubstrateJWT,
+	}, func() {
+		if _, err := Load(); err == nil {
+			t.Fatalf("expected error when substrate-jwt mode is set without issuer and audience")
+		}
+	})
+	withEnv(t, map[string]string{
+		"TEMPORAL_PROXY_STATIC_AUTH_FILE":   "/tmp/does-not-need-to-exist.json",
+		"TEMPORAL_PROXY_AUTH_MODE":          WorkerAuthModeSubstrateJWT,
+		"TEMPORAL_PROXY_SUBSTRATE_ISSUER":   "https://issuer.example.com",
+		"TEMPORAL_PROXY_SUBSTRATE_AUDIENCE": "temporal-proxy",
+	}, func() {
+		cfg, err := Load()
+		if err != nil {
+			t.Fatalf("Load: %v", err)
+		}
+		if cfg.SubstrateIssuer != "https://issuer.example.com" || cfg.SubstrateAudience != "temporal-proxy" {
+			t.Fatalf("unexpected substrate config: %+v", cfg)
+		}
+	})
+}

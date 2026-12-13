@@ -21,6 +21,10 @@ const (
 	// proxy. Distinct from the upstream AuthMode* values above.
 	WorkerAuthModeStatic = "static"
 	WorkerAuthModeJWT    = "jwt"
+	// WorkerAuthModeSubstrateJWT accepts Substrate actor JWTs (resolved via
+	// the auth file's "actors" section) and, chained after them, the file's
+	// static keys.
+	WorkerAuthModeSubstrateJWT = "substrate-jwt"
 
 	TLSModePlaintext = "plaintext"
 	TLSModeTLS       = "tls"
@@ -69,10 +73,15 @@ type Config struct {
 	Downstream DownstreamConfig
 
 	// WorkerAuthMode selects how downstream workers authenticate:
-	// WorkerAuthModeStatic (API keys) or WorkerAuthModeJWT (Google ID tokens).
+	// WorkerAuthModeStatic (API keys), WorkerAuthModeJWT (Google ID tokens)
+	// or WorkerAuthModeSubstrateJWT (Substrate actor JWTs, then API keys).
 	WorkerAuthMode string
 	StaticAuthFile string
 	JWTAudience    string
+	// SubstrateIssuer is the OIDC discovery base of the actor JWT issuer;
+	// SubstrateAudience the audience the egress gateway mints for.
+	SubstrateIssuer   string
+	SubstrateAudience string
 
 	TokenCacheBackend string
 	TokenCacheTTL     time.Duration
@@ -103,9 +112,11 @@ func Load() (Config, error) {
 			CertFile:   os.Getenv("TEMPORAL_PROXY_DOWNSTREAM_TLS_CERT_FILE"),
 			KeyFile:    os.Getenv("TEMPORAL_PROXY_DOWNSTREAM_TLS_KEY_FILE"),
 		},
-		WorkerAuthMode: getEnv("TEMPORAL_PROXY_AUTH_MODE", WorkerAuthModeStatic),
-		StaticAuthFile: getEnv("TEMPORAL_PROXY_STATIC_AUTH_FILE", defaultStaticAuthFile()),
-		JWTAudience:    os.Getenv("TEMPORAL_PROXY_JWT_AUDIENCE"),
+		WorkerAuthMode:    getEnv("TEMPORAL_PROXY_AUTH_MODE", WorkerAuthModeStatic),
+		StaticAuthFile:    getEnv("TEMPORAL_PROXY_STATIC_AUTH_FILE", defaultStaticAuthFile()),
+		JWTAudience:       os.Getenv("TEMPORAL_PROXY_JWT_AUDIENCE"),
+		SubstrateIssuer:   os.Getenv("TEMPORAL_PROXY_SUBSTRATE_ISSUER"),
+		SubstrateAudience: os.Getenv("TEMPORAL_PROXY_SUBSTRATE_AUDIENCE"),
 		TokenCacheBackend: getEnv(
 			"TEMPORAL_PROXY_TOKEN_CACHE_BACKEND",
 			TokenCacheBackendLocal,
@@ -204,8 +215,12 @@ func (c Config) validate() []error {
 		if c.JWTAudience == "" {
 			errs = append(errs, errors.New("TEMPORAL_PROXY_JWT_AUDIENCE is required when TEMPORAL_PROXY_AUTH_MODE=jwt"))
 		}
+	case WorkerAuthModeSubstrateJWT:
+		if c.SubstrateIssuer == "" || c.SubstrateAudience == "" {
+			errs = append(errs, errors.New("TEMPORAL_PROXY_SUBSTRATE_ISSUER and TEMPORAL_PROXY_SUBSTRATE_AUDIENCE are required when TEMPORAL_PROXY_AUTH_MODE=substrate-jwt"))
+		}
 	default:
-		errs = append(errs, fmt.Errorf("TEMPORAL_PROXY_AUTH_MODE: invalid value %q (want %q or %q)", c.WorkerAuthMode, WorkerAuthModeStatic, WorkerAuthModeJWT))
+		errs = append(errs, fmt.Errorf("TEMPORAL_PROXY_AUTH_MODE: invalid value %q (want %q, %q or %q)", c.WorkerAuthMode, WorkerAuthModeStatic, WorkerAuthModeJWT, WorkerAuthModeSubstrateJWT))
 	}
 
 	if c.TokenCacheTTL <= 0 {

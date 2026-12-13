@@ -67,13 +67,13 @@ before any request is forwarded. For each incoming call it:
 
 ## Authentication
 
-Workers authenticate to the proxy using one of two modes, selected at startup with
-`TEMPORAL_PROXY_AUTH_MODE`. Both resolve a credential to the same identity table, loaded once at
+Workers authenticate to the proxy using one of three modes, selected at startup with
+`TEMPORAL_PROXY_AUTH_MODE`. All resolve a credential to the same identity table, loaded once at
 startup from a single JSON **auth file**.
 
 ### The auth file
 
-One file holds both credential tables; a deployment uses only the section that matches its auth mode.
+One file holds all credential tables; a deployment uses only the sections that match its auth mode.
 
 ```json
 {
@@ -82,6 +82,9 @@ One file holds both credential tables; a deployment uses only the section that m
   },
   "emails": {
     "worker@my-project.iam.gserviceaccount.com": { "namespace": "default", "task_queues": ["my-queue"], "subject": "fleet-a" }
+  },
+  "actors": {
+    "actor/my-atespace/sandbox-1": { "namespace": "default", "task_queues": ["sandbox-1"] }
   }
 }
 ```
@@ -89,7 +92,8 @@ One file holds both credential tables; a deployment uses only the section that m
 - `namespace` and `task_queues` are required per entry; `task_queues` must be a non-empty array of
   non-empty names. `subject` is an optional label used only in logs.
 - Each identity is still limited to one namespace, even when it is authorized for multiple task queues.
-- API keys are stored hashed (sha256) in memory; emails are stored as-is.
+- API keys are stored hashed (sha256) in memory; emails and actor subjects are stored as-is.
+- `actors` keys must have the form `actor/<atespace>/<name>`; `subject` defaults to the actor subject.
 - A default file is baked into the proxy image at build time (`cmd/temporal-proxy/kodata/static-auth.json`,
   exposed at runtime via `KO_DATA_PATH`), so the container starts out of the box. Mount your own file
   over it, or point `TEMPORAL_PROXY_STATIC_AUTH_FILE` elsewhere, to authorize real workers.
@@ -100,10 +104,18 @@ One file holds both credential tables; a deployment uses only the section that m
 |------|---------------------------|------------------------------------|--------------|
 | **static** (default) | `static` | A shared API key string | the `keys` table |
 | **jwt** | `jwt` | A Google-signed ID token (e.g. a Cloud Run identity token) | the `email` claim → the `emails` table |
+| **substrate-jwt** | `substrate-jwt` | An Agent Substrate actor JWT (injected by Substrate's egress gateway), or an API key | the `sub` claim → the `actors` table; API keys → the `keys` table |
 
 In `jwt` mode the proxy verifies the token's signature against Google's public certs, checks its
 audience against `TEMPORAL_PROXY_JWT_AUDIENCE`, requires `email_verified`, and maps the `email` claim
 to the `emails` table. `TEMPORAL_PROXY_JWT_AUDIENCE` is required in this mode.
+
+In `substrate-jwt` mode the proxy fetches the issuer's signing keys through OIDC discovery
+(`TEMPORAL_PROXY_SUBSTRATE_ISSUER` + `/.well-known/openid-configuration`), caches them by `kid`
+(refetching on an unknown `kid` at most every 30 seconds), requires issuer, audience
+(`TEMPORAL_PROXY_SUBSTRATE_AUDIENCE`) and expiry, and maps the `sub` claim
+(`actor/<atespace>/<name>`) to the `actors` table. Credentials that are not valid actor JWTs are
+then tried against the `keys` table, so workers outside Substrate keep their API keys.
 
 ---
 
@@ -116,9 +128,11 @@ All configuration is via environment variables (`internal/config/config.go`).
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `TEMPORAL_PROXY_LISTEN_ADDR` | `127.0.0.1:7243` | Address the proxy listens on. Use `0.0.0.0:8080` on Cloud Run. |
-| `TEMPORAL_PROXY_AUTH_MODE` | `static` | `static` or `jwt`. |
+| `TEMPORAL_PROXY_AUTH_MODE` | `static` | `static`, `jwt` or `substrate-jwt`. |
 | `TEMPORAL_PROXY_STATIC_AUTH_FILE` | baked-in default | Path to the unified auth file. |
 | `TEMPORAL_PROXY_JWT_AUDIENCE` | — | Required in `jwt` mode; expected `aud` of the worker's ID token. |
+| `TEMPORAL_PROXY_SUBSTRATE_ISSUER` | — | Required in `substrate-jwt` mode; OIDC discovery base URL of the actor JWT issuer. |
+| `TEMPORAL_PROXY_SUBSTRATE_AUDIENCE` | — | Required in `substrate-jwt` mode; expected `aud` of actor JWTs. |
 | `TEMPORAL_PROXY_DOWNSTREAM_TLS_MODE` | `plaintext` | `plaintext` or `tls`. Leave `plaintext` behind Cloud Run (which terminates TLS). |
 | `TEMPORAL_PROXY_DOWNSTREAM_TLS_CERT_FILE` / `..._KEY_FILE` | — | Required when downstream TLS mode is `tls`. |
 

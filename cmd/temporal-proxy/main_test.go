@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/02strich/temporal-untrusted-workers/internal/config"
@@ -26,5 +28,22 @@ func TestValkeyTLSConfigRejectsInvalidCAFile(t *testing.T) {
 	_, err := valkeyTLSConfig(config.ValkeyConfig{TLSMode: config.TLSModeTLS, TLSCAFile: path})
 	if err == nil {
 		t.Fatalf("expected invalid CA file to fail")
+	}
+}
+
+func TestSubstrateAuthenticatorFallsBackToKeys(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "auth.json")
+	body := `{"keys": {"wk_1": {"namespace": "default", "task_queues": ["q"]}},
+	          "actors": {"actor/ns/sb-1": {"namespace": "default", "task_queues": ["sb-1"]}}}`
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a, err := buildSubstrateAuthenticator(config.Config{StaticAuthFile: path, SubstrateIssuer: "https://issuer.invalid", SubstrateAudience: "temporal-proxy"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := a.Authenticate(context.Background(), "wk_1")
+	if err != nil || !id.Valid || !id.AllowsTaskQueue("q") {
+		t.Fatalf("static key through the chain: %+v %v", id, err)
 	}
 }

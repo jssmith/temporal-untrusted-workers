@@ -3,6 +3,7 @@ module github.com/02strich/temporal-untrusted-workers
 go 1.25.4
 
 require (
+	github.com/golang-jwt/jwt/v5 v5.4.0
 	github.com/valkey-io/valkey-go v1.0.77
 	go.temporal.io/api v1.63.5
 	google.golang.org/api v0.292.0

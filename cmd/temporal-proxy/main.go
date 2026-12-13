@@ -45,6 +45,8 @@ func run() error {
 	switch cfg.WorkerAuthMode {
 	case config.WorkerAuthModeJWT:
 		authenticator, err = auth.NewJWTAuthenticatorFromFile(context.Background(), cfg.StaticAuthFile, cfg.JWTAudience)
+	case config.WorkerAuthModeSubstrateJWT:
+		authenticator, err = buildSubstrateAuthenticator(cfg)
 	default:
 		authenticator, err = auth.NewStaticAuthenticatorFromFile(cfg.StaticAuthFile)
 	}
@@ -166,4 +168,19 @@ func maxDuration(a, b time.Duration) time.Duration {
 		return a
 	}
 	return b
+}
+
+// buildSubstrateAuthenticator accepts Substrate actor JWTs (the auth file's
+// "actors" section) and, after them, the file's static keys, so workers that
+// are not Substrate actors keep their API keys.
+func buildSubstrateAuthenticator(cfg config.Config) (auth.Authenticator, error) {
+	actors, err := auth.NewSubstrateJWTAuthenticatorFromFile(cfg.StaticAuthFile, cfg.SubstrateIssuer, cfg.SubstrateAudience)
+	if err != nil {
+		return nil, err
+	}
+	keys, err := auth.NewStaticAuthenticatorFromFile(cfg.StaticAuthFile)
+	if err != nil {
+		return nil, err
+	}
+	return auth.Chain{actors, keys}, nil
 }
