@@ -176,6 +176,46 @@ get the request context and the caller, including the workflow run.
 `TEMPORAL_PROXY_AGENT_POLICY_MODE=audit` logs what the policy would deny and forwards it anyway. Use
 it to find the commands a new agent emits, never in production.
 
+### Wake and idle
+
+For a registered agent the proxy is the only poller of the sandbox's task queue. It also polls the
+worker's sticky queue once the worker names one. Tasks go into a per-agent inbox. The worker's polls
+are answered from the inbox and held until a task arrives or `TEMPORAL_PROXY_WORKER_POLL_TIMEOUT`
+passes. The proxy therefore knows when an agent is idle and when work arrives, and it suspends and
+resumes the sandbox:
+
+```
+AWAKE --idle--> SUSPENDING --> SUSPENDED --task--> RESUMING --> AWAKE
+```
+
+- **Idle:** no outstanding task and an empty inbox for the registration's `idle_timeout_seconds`
+  (default `TEMPORAL_PROXY_DEFAULT_IDLE_TIMEOUT`). The proxy suspends the sandbox.
+- **Work for a suspended agent:** the proxy resumes the sandbox, then delivers the task to the
+  resumed worker's first poll.
+- **Silent worker:** the agent is awake with work waiting, but its worker has not polled for
+  `TEMPORAL_PROXY_WORKER_SILENT_TIMEOUT`. The sandbox is presumed dead and cycled (suspended, then
+  resumed).
+- **Expired tasks:** a task whose `workflow_task_timeout_seconds` passes in the inbox is dropped; the
+  server retries it.
+
+**The lifecycle contract.** Each registration names a workflow (`lifecycle.workflow_id`), usually
+the agent host's, which implements:
+
+| Handler | Default name | Argument | Contract |
+|---------|--------------|----------|----------|
+| update | `sandbox-suspend` | `{"agent_id", "reason"}` (`idle` or `silent-worker`) | idempotent; returns once the sandbox is suspended |
+| update | `sandbox-resume` | `{"agent_id", "reason"}` (`work`) | idempotent; returns once the worker is running |
+| query | `sandbox-state` | — | `"running"`, `"suspended"` or `"gone"` |
+
+Registrations can rename them
+(`"lifecycle": {"workflow_id": …, "suspend_update": …, "resume_update": …, "state_query": …}`).
+Each attempt uses a new update ID. The proxy calls them through its own SDK client, built from the
+upstream settings. After a restart it asks each agent's state query to recover suspended agents.
+
+The admin API's agent view adds the state, inbox depth, held polls and wake/suspend counters.
+`/metrics` adds wake, suspend and failure counters, resume and suspend latency, task-to-worker
+latency, agents by state, held polls, upstream polls in flight and inbox depth.
+
 ---
 
 ## Configuration (proxy)
@@ -232,6 +272,11 @@ All configuration is via environment variables (`internal/config/config.go`).
 | `TEMPORAL_PROXY_STORE_PATH` | `proxy.db` | bbolt file for registrations. |
 | `TEMPORAL_PROXY_AGENT_AUTH_MODE` | `static` | `static` (per-agent keys) or `substrate-jwt` (actor subjects; uses `TEMPORAL_PROXY_SUBSTRATE_ISSUER` / `_AUDIENCE`). |
 | `TEMPORAL_PROXY_AGENT_POLICY_MODE` | `enforce` | `enforce` or `audit`. |
+| `TEMPORAL_PROXY_DEFAULT_IDLE_TIMEOUT` | `60s` | Idle time before suspend, when the registration sets none. |
+| `TEMPORAL_PROXY_WORKER_POLL_TIMEOUT` | `60s` | How long a worker poll is held before an empty answer. |
+| `TEMPORAL_PROXY_MAX_HELD_POLLS` | `10` | Worker polls held per agent. |
+| `TEMPORAL_PROXY_WORKER_SILENT_TIMEOUT` | `2m` | Awake, work waiting and no worker poll for this long: cycle the sandbox. |
+| `TEMPORAL_PROXY_LIFECYCLE_NAMESPACE` | `default` | Namespace of the lifecycle client. |
 
 ---
 
