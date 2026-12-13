@@ -17,6 +17,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/02strich/temporal-untrusted-workers/internal/actions"
+	"github.com/02strich/temporal-untrusted-workers/internal/agents"
 	"github.com/02strich/temporal-untrusted-workers/internal/auth"
 	"github.com/02strich/temporal-untrusted-workers/internal/rpcpolicy"
 	"github.com/02strich/temporal-untrusted-workers/internal/scope"
@@ -41,12 +42,33 @@ func IdentityFromContext(ctx context.Context) (auth.Identity, bool) {
 // before any handler - registering it via grpc.UnaryInterceptor on the
 // server that hosts proxy.Server guarantees that.
 func NewInterceptor(authenticator auth.Authenticator, cache tokencache.Store) grpc.UnaryServerInterceptor {
+	return NewInterceptorWithOptions(authenticator, cache, InterceptorOptions{})
+}
+
+// InterceptorOptions adds the registered-agent path to the interceptor.
+type InterceptorOptions struct {
+	// Agents resolves identities with AgentID set. Nil disables agents.
+	Agents *agents.Registry
+	// Validator checks agents' commands. Nil means agents.AgentPolicy{}.
+	Validator agents.CommandValidator
+	// Metrics records denials. Nil means no metrics.
+	Metrics *agents.Metrics
+}
+
+// NewInterceptorWithOptions is NewInterceptor with the agent extensions.
+func NewInterceptorWithOptions(authenticator auth.Authenticator, cache tokencache.Store, opts InterceptorOptions) grpc.UnaryServerInterceptor {
+	if opts.Validator == nil {
+		opts.Validator = agents.AgentPolicy{}
+	}
+	if opts.Metrics == nil {
+		opts.Metrics = agents.NopMetrics()
+	}
 	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 		rpcName := rpcNameFromFullMethod(info.FullMethod)
 
-		policy, allowed := rpcpolicy.Allowed[rpcName]
-		if !allowed {
+		if !rpcpolicy.Known(rpcName) {
 			slog.Warn("access denied: rpc not permitted through proxy", "rpc", rpcName)
+			opts.Metrics.DeniedRPC(rpcName, false)
 			return nil, status.Errorf(codes.PermissionDenied, "access denied: rpc %q is not permitted through this proxy", rpcName)
 		}
 
@@ -62,18 +84,44 @@ func NewInterceptor(authenticator auth.Authenticator, cache tokencache.Store) gr
 			return nil, status.Error(codes.PermissionDenied, "access denied: invalid credentials")
 		}
 
+		isAgent := identity.AgentID != ""
+		policy, allowed := rpcpolicy.For(rpcName, isAgent)
+		if !allowed {
+			slog.Warn("access denied: rpc not permitted for this identity", "rpc", rpcName, "subject", identity.Subject, "agent_id", identity.AgentID)
+			opts.Metrics.DeniedRPC(rpcName, isAgent)
+			return nil, status.Errorf(codes.PermissionDenied, "access denied: rpc %q is not permitted for this identity", rpcName)
+		}
+		var agent *agents.Agent
+		if isAgent {
+			if opts.Agents != nil {
+				agent = opts.Agents.Get(identity.AgentID)
+			}
+			if agent == nil {
+				return nil, status.Error(codes.PermissionDenied, "access denied: agent is not registered")
+			}
+		}
+
 		protoReq, ok := req.(proto.Message)
 		if !ok {
 			return nil, status.Error(codes.Internal, "proxy: request does not implement proto.Message")
 		}
 
-		scopedTaskQueue, err := authorizeRequest(ctx, protoReq, rpcName, policy, identity, cache)
+		scopedTaskQueue, err := authorizeRequest(ctx, protoReq, rpcName, policy, identity, cache, agentCheck{agent: agent, validator: opts.Validator})
 		if err != nil {
-			slog.Warn("access denied", "rpc", rpcName, "subject", identity.Subject, "reason", err.Error())
+			var denied *agents.CommandDeniedError
+			if errors.As(err, &denied) {
+				slog.Warn("command denied", "agent_id", identity.AgentID, "command", denied.Command, "index", denied.Index, "reason", denied.Reason)
+				opts.Metrics.DeniedCommand(identity.AgentID, denied.Command)
+				agent.OnCommandDenied()
+			} else {
+				slog.Warn("access denied", "rpc", rpcName, "subject", identity.Subject, "reason", err.Error())
+				opts.Metrics.DeniedRPC(rpcName, isAgent)
+			}
 			return nil, grpcErrorForAuthorizationError(err)
 		}
 
 		ctx = context.WithValue(ctx, identityContextKey{}, identity)
+		opts.Metrics.AllowedRPC(rpcName, isAgent)
 
 		resp, err := handler(ctx, req)
 		if err != nil {
@@ -178,7 +226,14 @@ func extractAPIKey(ctx context.Context) (string, error) {
 // additionally validates that none of the request's commands target anywhere
 // outside the queue that issued the workflow task token. It returns the
 // concrete task queue this request is scoped to, when one is established.
-func authorizeRequest(ctx context.Context, req proto.Message, rpcName string, policy rpcpolicy.Policy, identity auth.Identity, cache tokencache.Store) (string, error) {
+// agentCheck carries the agent-specific checks into authorizeRequest; agent
+// is nil for ordinary (file-configured) identities.
+type agentCheck struct {
+	agent     *agents.Agent
+	validator agents.CommandValidator
+}
+
+func authorizeRequest(ctx context.Context, req proto.Message, rpcName string, policy rpcpolicy.Policy, identity auth.Identity, cache tokencache.Store, ac agentCheck) (string, error) {
 	switch policy.Category {
 	case rpcpolicy.CategoryPoll:
 		ns, _ := scope.RequestNamespace(req)
@@ -231,13 +286,39 @@ func authorizeRequest(ctx context.Context, req proto.Message, rpcName string, po
 
 		if rpcName == "RespondWorkflowTaskCompleted" {
 			if r, ok := req.(*workflowservice.RespondWorkflowTaskCompletedRequest); ok {
-				if err := scope.ValidateCommands(r.GetCommands(), identity.Namespace, entry.TaskQueue); err != nil {
+				if ac.agent != nil {
+					wf := ac.agent.WorkflowForToken(token)
+					cc := agents.CommandContext{
+						Identity:     identity,
+						Registration: ac.agent.Registration(),
+						TaskQueue:    entry.TaskQueue,
+						WorkflowID:   wf.WorkflowID,
+						RunID:        wf.RunID,
+						WorkflowType: wf.Type,
+						IsChild:      ac.agent.IsChild,
+					}
+					if err := ac.validator.ValidateCommands(ctx, cc, r.GetCommands()); err != nil {
+						return "", err
+					}
+				} else if err := scope.ValidateCommands(r.GetCommands(), identity.Namespace, entry.TaskQueue); err != nil {
 					return "", err
 				}
 			}
 		}
 
 		return entry.TaskQueue, nil
+
+	case rpcpolicy.CategoryHistory:
+		r, ok := req.(*workflowservice.GetWorkflowExecutionHistoryRequest)
+		if !ok || ac.agent == nil {
+			return "", errors.New("history reads are only allowed for registered agents")
+		}
+		if r.GetNamespace() != identity.Namespace {
+			return "", fmt.Errorf("namespace %q not authorized for this identity", r.GetNamespace())
+		}
+		if wf := r.GetExecution().GetWorkflowId(); !ac.agent.OwnsWorkflow(wf) {
+			return "", fmt.Errorf("workflow %q does not belong to this agent", wf)
+		}
 
 	case rpcpolicy.CategoryUnscoped:
 		// A valid, recognized identity is sufficient.

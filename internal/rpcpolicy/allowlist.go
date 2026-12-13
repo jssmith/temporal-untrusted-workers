@@ -27,6 +27,10 @@ const (
 	// CategoryWorkerHeartbeat requests carry an explicit namespace and a batch
 	// of WorkerHeartbeat entries, each with its own normal task queue name.
 	CategoryWorkerHeartbeat
+	// CategoryHistory requests carry a namespace and a workflow execution;
+	// the execution must belong to the calling agent. Only agent identities
+	// may use it.
+	CategoryHistory
 )
 
 // Policy describes how the proxy should treat one allowed RPC.
@@ -89,4 +93,40 @@ var Allowed = map[string]Policy{
 	// carries no task token, so every reported heartbeat entry is scoped by its
 	// explicit task queue instead.
 	"RecordWorkerHeartbeat": {Category: CategoryWorkerHeartbeat},
+}
+
+// AgentAllowed is the narrower RPC set for registered agents (identities
+// with AgentID set). An agent's sandbox runs only its workflows: activities
+// and Nexus handlers run on trusted workers, so activity and Nexus polls and
+// responses are denied.
+// GetWorkflowExecutionHistory is added because a stock worker needs it on a
+// cache miss (after a cold restart) and for paginated histories; it is scoped
+// to workflows the agent owns.
+var AgentAllowed = map[string]Policy{
+	"PollWorkflowTaskQueue":        {Category: CategoryPoll},
+	"RespondWorkflowTaskCompleted": {Category: CategoryToken, Terminal: true},
+	"RespondWorkflowTaskFailed":    {Category: CategoryToken, Terminal: true},
+	"RespondQueryTaskCompleted":    {Category: CategoryToken, Terminal: false},
+	"GetSystemInfo":                {Category: CategoryUnscoped},
+	"DescribeNamespace":            {Category: CategoryNamespaceOnly},
+	"ShutdownWorker":               {Category: CategoryWorker},
+	"RecordWorkerHeartbeat":        {Category: CategoryWorkerHeartbeat},
+	"GetWorkflowExecutionHistory":  {Category: CategoryHistory},
+}
+
+// Known reports whether rpc is allowed for any kind of identity.
+func Known(rpc string) bool {
+	_, a := Allowed[rpc]
+	_, b := AgentAllowed[rpc]
+	return a || b
+}
+
+// For returns the policy for rpc and the given identity kind.
+func For(rpc string, agent bool) (Policy, bool) {
+	if agent {
+		p, ok := AgentAllowed[rpc]
+		return p, ok
+	}
+	p, ok := Allowed[rpc]
+	return p, ok
 }

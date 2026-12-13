@@ -14,6 +14,10 @@ type Identity struct {
 	// Subject is an optional human-readable identifier for the credential,
 	// used only for logging/audit.
 	Subject string
+	// AgentID is set for identities of live-registered agents (the agent
+	// registry). Such identities get the narrower agent RPC allowlist and
+	// their agent's command policy.
+	AgentID string
 }
 
 // Chain tries each Authenticator in order and returns the first valid

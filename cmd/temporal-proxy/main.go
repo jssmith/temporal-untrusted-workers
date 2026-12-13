@@ -20,6 +20,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 
+	"github.com/02strich/temporal-untrusted-workers/internal/agents"
 	"github.com/02strich/temporal-untrusted-workers/internal/auth"
 	"github.com/02strich/temporal-untrusted-workers/internal/config"
 	"github.com/02strich/temporal-untrusted-workers/internal/proxy"
@@ -42,16 +43,18 @@ func run() error {
 	configureLogging(cfg.LogLevel)
 
 	var authenticator auth.Authenticator
-	switch cfg.WorkerAuthMode {
-	case config.WorkerAuthModeJWT:
-		authenticator, err = auth.NewJWTAuthenticatorFromFile(context.Background(), cfg.StaticAuthFile, cfg.JWTAudience)
-	case config.WorkerAuthModeSubstrateJWT:
-		authenticator, err = buildSubstrateAuthenticator(cfg)
-	default:
-		authenticator, err = auth.NewStaticAuthenticatorFromFile(cfg.StaticAuthFile)
-	}
-	if err != nil {
-		return fmt.Errorf("building authenticator: %w", err)
+	if cfg.StaticAuthFile != "" {
+		switch cfg.WorkerAuthMode {
+		case config.WorkerAuthModeJWT:
+			authenticator, err = auth.NewJWTAuthenticatorFromFile(context.Background(), cfg.StaticAuthFile, cfg.JWTAudience)
+		case config.WorkerAuthModeSubstrateJWT:
+			authenticator, err = buildSubstrateAuthenticator(cfg)
+		default:
+			authenticator, err = auth.NewStaticAuthenticatorFromFile(cfg.StaticAuthFile)
+		}
+		if err != nil {
+			return fmt.Errorf("building authenticator: %w", err)
+		}
 	}
 
 	upstreamClient, upstreamConn, err := upstream.Dial(cfg.Upstream)
@@ -70,7 +73,23 @@ func run() error {
 		}
 	}()
 
-	serverOpts := []grpc.ServerOption{grpc.UnaryInterceptor(proxy.NewInterceptor(authenticator, cache))}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	interceptorOpts := proxy.InterceptorOptions{}
+	var registry *agents.Registry
+	if cfg.Agents.Enabled() {
+		var shutdownAgents func()
+		registry, authenticator, interceptorOpts, shutdownAgents, err = setupAgents(ctx, cfg, authenticator)
+		if err != nil {
+			return err
+		}
+		defer shutdownAgents()
+	}
+	if authenticator == nil {
+		return fmt.Errorf("no authenticator configured")
+	}
+
+	serverOpts := []grpc.ServerOption{grpc.UnaryInterceptor(proxy.NewInterceptorWithOptions(authenticator, cache, interceptorOpts))}
 	if cfg.Downstream.TLSMode == config.TLSModeTLS {
 		creds, err := credentials.NewServerTLSFromFile(cfg.Downstream.CertFile, cfg.Downstream.KeyFile)
 		if err != nil {
@@ -80,15 +99,12 @@ func run() error {
 	}
 
 	grpcServer := grpc.NewServer(serverOpts...)
-	workflowservice.RegisterWorkflowServiceServer(grpcServer, &proxy.Server{Upstream: upstreamClient})
+	workflowservice.RegisterWorkflowServiceServer(grpcServer, &proxy.Server{Upstream: upstreamClient, Agents: registry})
 
 	listener, err := net.Listen("tcp", cfg.Downstream.ListenAddr)
 	if err != nil {
 		return fmt.Errorf("listening on %s: %w", cfg.Downstream.ListenAddr, err)
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 
 	serveErr := make(chan error, 1)
 	go func() {

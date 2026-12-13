@@ -88,8 +88,35 @@ type Config struct {
 	TokenCacheMaxSize int
 	Valkey            ValkeyConfig
 
+	// Agents configures live registration of agents. Disabled when
+	// AdminListenAddr is empty.
+	Agents AgentsConfig
+
 	LogLevel string
 }
+
+// Agent credential modes.
+const (
+	AgentAuthStatic       = "static"
+	AgentAuthSubstrateJWT = "substrate-jwt"
+)
+
+// AgentsConfig configures live agent registration.
+type AgentsConfig struct {
+	AdminListenAddr string
+	AdminTokenFile  string
+	StorePath       string
+	// AuthMode is how agents' sandboxes authenticate: a static key per
+	// agent, or a Substrate actor JWT whose subject is in the registration
+	// (issuer and audience from TEMPORAL_PROXY_SUBSTRATE_*).
+	AuthMode string // AgentAuthStatic | AgentAuthSubstrateJWT
+	// PolicyMode is "enforce" (default) or "audit": log what the agent
+	// command policy would deny and forward it anyway (never in production).
+	PolicyMode string
+}
+
+// Enabled reports whether live agent registration is on.
+func (a AgentsConfig) Enabled() bool { return a.AdminListenAddr != "" }
 
 // Load reads configuration from environment variables, applies defaults,
 // and validates the result. All problems are collected and returned
@@ -128,6 +155,13 @@ func Load() (Config, error) {
 			TLSCAFile: os.Getenv("TEMPORAL_PROXY_VALKEY_TLS_CA_FILE"),
 		},
 		LogLevel: getEnv("TEMPORAL_PROXY_LOG_LEVEL", "info"),
+		Agents: AgentsConfig{
+			AdminListenAddr: os.Getenv("TEMPORAL_PROXY_ADMIN_LISTEN_ADDR"),
+			AdminTokenFile:  os.Getenv("TEMPORAL_PROXY_ADMIN_TOKEN_FILE"),
+			StorePath:       getEnv("TEMPORAL_PROXY_STORE_PATH", "proxy.db"),
+			AuthMode:        getEnv("TEMPORAL_PROXY_AGENT_AUTH_MODE", AgentAuthStatic),
+			PolicyMode:      getEnv("TEMPORAL_PROXY_AGENT_POLICY_MODE", "enforce"),
+		},
 	}
 
 	var errs []error
@@ -205,7 +239,25 @@ func (c Config) validate() []error {
 		errs = append(errs, fmt.Errorf("TEMPORAL_PROXY_DOWNSTREAM_TLS_MODE: invalid value %q (want %q or %q)", c.Downstream.TLSMode, TLSModePlaintext, TLSModeTLS))
 	}
 
-	if c.StaticAuthFile == "" {
+	if c.Agents.Enabled() {
+		if c.Agents.AdminTokenFile == "" {
+			errs = append(errs, errors.New("TEMPORAL_PROXY_ADMIN_TOKEN_FILE is required when TEMPORAL_PROXY_ADMIN_LISTEN_ADDR is set"))
+		}
+		switch c.Agents.AuthMode {
+		case AgentAuthStatic:
+		case AgentAuthSubstrateJWT:
+			if c.SubstrateIssuer == "" || c.SubstrateAudience == "" {
+				errs = append(errs, errors.New("TEMPORAL_PROXY_SUBSTRATE_ISSUER and TEMPORAL_PROXY_SUBSTRATE_AUDIENCE are required when TEMPORAL_PROXY_AGENT_AUTH_MODE=substrate-jwt"))
+			}
+		default:
+			errs = append(errs, fmt.Errorf("TEMPORAL_PROXY_AGENT_AUTH_MODE: invalid value %q (want %q or %q)", c.Agents.AuthMode, AgentAuthStatic, AgentAuthSubstrateJWT))
+		}
+		if c.Agents.PolicyMode != "enforce" && c.Agents.PolicyMode != "audit" {
+			errs = append(errs, fmt.Errorf("TEMPORAL_PROXY_AGENT_POLICY_MODE must be enforce or audit, got %q", c.Agents.PolicyMode))
+		}
+	}
+
+	if c.StaticAuthFile == "" && !c.Agents.Enabled() {
 		errs = append(errs, errors.New("TEMPORAL_PROXY_STATIC_AUTH_FILE is required (it configures the shipped Authenticators)"))
 	}
 

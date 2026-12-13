@@ -4,6 +4,8 @@ import (
 	"context"
 
 	"go.temporal.io/api/workflowservice/v1"
+
+	"github.com/02strich/temporal-untrusted-workers/internal/agents"
 )
 
 // Server implements workflowservice.WorkflowServiceServer for exactly the
@@ -18,10 +20,46 @@ type Server struct {
 	workflowservice.UnimplementedWorkflowServiceServer
 
 	Upstream workflowservice.WorkflowServiceClient
+
+	// Agents, when set, serves identities of registered agents: their
+	// workflow tasks and responses are tracked for the agent's command policy
+	// (the workflow run behind each task, the children it starts).
+	Agents *agents.Registry
+}
+
+// agentFor returns the registered agent behind ctx's identity, or nil.
+func (s *Server) agentFor(ctx context.Context) *agents.Agent {
+	if s.Agents == nil {
+		return nil
+	}
+	id, ok := IdentityFromContext(ctx)
+	if !ok || id.AgentID == "" {
+		return nil
+	}
+	return s.Agents.Get(id.AgentID)
 }
 
 func (s *Server) PollWorkflowTaskQueue(ctx context.Context, req *workflowservice.PollWorkflowTaskQueueRequest) (*workflowservice.PollWorkflowTaskQueueResponse, error) {
-	return s.Upstream.PollWorkflowTaskQueue(ctx, req)
+	resp, err := s.Upstream.PollWorkflowTaskQueue(ctx, req)
+	if err == nil {
+		if a := s.agentFor(ctx); a != nil {
+			a.OnWorkflowTask(resp)
+		}
+	}
+	return resp, err
+}
+
+// GetWorkflowExecutionHistory is allowed only for agents, scoped by the
+// interceptor to workflows the agent owns. Each first-page fetch is a worker
+// cache miss and is counted.
+func (s *Server) GetWorkflowExecutionHistory(ctx context.Context, req *workflowservice.GetWorkflowExecutionHistoryRequest) (*workflowservice.GetWorkflowExecutionHistoryResponse, error) {
+	resp, err := s.Upstream.GetWorkflowExecutionHistory(ctx, req)
+	if err == nil && len(req.GetNextPageToken()) == 0 {
+		if a := s.agentFor(ctx); a != nil {
+			a.OnHistoryFetch()
+		}
+	}
+	return resp, err
 }
 
 func (s *Server) PollActivityTaskQueue(ctx context.Context, req *workflowservice.PollActivityTaskQueueRequest) (*workflowservice.PollActivityTaskQueueResponse, error) {
@@ -33,11 +71,24 @@ func (s *Server) PollNexusTaskQueue(ctx context.Context, req *workflowservice.Po
 }
 
 func (s *Server) RespondWorkflowTaskCompleted(ctx context.Context, req *workflowservice.RespondWorkflowTaskCompletedRequest) (*workflowservice.RespondWorkflowTaskCompletedResponse, error) {
-	return s.Upstream.RespondWorkflowTaskCompleted(ctx, req)
+	resp, err := s.Upstream.RespondWorkflowTaskCompleted(ctx, req)
+	if a := s.agentFor(ctx); a != nil {
+		if err == nil {
+			a.OnRespondCompleted(req, resp)
+		} else {
+			// The token is spent either way (or will time out).
+			a.OnRespondFailed(req.GetTaskToken())
+		}
+	}
+	return resp, err
 }
 
 func (s *Server) RespondWorkflowTaskFailed(ctx context.Context, req *workflowservice.RespondWorkflowTaskFailedRequest) (*workflowservice.RespondWorkflowTaskFailedResponse, error) {
-	return s.Upstream.RespondWorkflowTaskFailed(ctx, req)
+	resp, err := s.Upstream.RespondWorkflowTaskFailed(ctx, req)
+	if a := s.agentFor(ctx); a != nil {
+		a.OnRespondFailed(req.GetTaskToken())
+	}
+	return resp, err
 }
 
 func (s *Server) RecordActivityTaskHeartbeat(ctx context.Context, req *workflowservice.RecordActivityTaskHeartbeatRequest) (*workflowservice.RecordActivityTaskHeartbeatResponse, error) {
@@ -65,7 +116,11 @@ func (s *Server) RespondNexusTaskFailed(ctx context.Context, req *workflowservic
 }
 
 func (s *Server) RespondQueryTaskCompleted(ctx context.Context, req *workflowservice.RespondQueryTaskCompletedRequest) (*workflowservice.RespondQueryTaskCompletedResponse, error) {
-	return s.Upstream.RespondQueryTaskCompleted(ctx, req)
+	resp, err := s.Upstream.RespondQueryTaskCompleted(ctx, req)
+	if a := s.agentFor(ctx); a != nil {
+		a.OnQueryCompleted(req.GetTaskToken())
+	}
+	return resp, err
 }
 
 func (s *Server) GetSystemInfo(ctx context.Context, req *workflowservice.GetSystemInfoRequest) (*workflowservice.GetSystemInfoResponse, error) {
