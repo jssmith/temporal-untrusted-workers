@@ -79,7 +79,7 @@ func run() error {
 	var registry *agents.Registry
 	if cfg.Agents.Enabled() {
 		var shutdownAgents func()
-		registry, authenticator, interceptorOpts, shutdownAgents, err = setupAgents(ctx, cfg, authenticator)
+		registry, authenticator, interceptorOpts, shutdownAgents, err = setupAgents(ctx, cfg, upstreamClient, cache, authenticator)
 		if err != nil {
 			return err
 		}

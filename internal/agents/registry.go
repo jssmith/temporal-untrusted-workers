@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"sort"
 	"sync"
+	"time"
 
 	"github.com/02strich/temporal-untrusted-workers/internal/auth"
 )
@@ -41,7 +42,7 @@ func NewRegistry(store Store, opts Options) *Registry {
 func (r *Registry) Options() *Options { return r.opts }
 
 // Register adds an agent or, for an existing agent_id, updates its mutable
-// fields (command policy lists, credential).
+// fields (allowed endpoints, idle timeout, task timeout, credential).
 // Idempotent. Returns true when the agent is new.
 func (r *Registry) Register(reg *Registration) (bool, error) {
 	if err := reg.Validate(); err != nil {
@@ -51,7 +52,8 @@ func (r *Registry) Register(reg *Registration) (bool, error) {
 	defer r.mu.Unlock()
 	if a, ok := r.agents[reg.AgentID]; ok {
 		old := a.Registration()
-		if old.Namespace != reg.Namespace || old.TaskQueue != reg.TaskQueue || old.AgentWorkflowID != reg.AgentWorkflowID {
+		if old.Namespace != reg.Namespace || old.TaskQueue != reg.TaskQueue ||
+			old.Lifecycle.WorkflowID != reg.Lifecycle.WorkflowID || old.AgentWorkflowID != reg.AgentWorkflowID {
 			return false, fmt.Errorf("%w: agent %q is registered with a different queue or workflow ids", ErrConflict, reg.AgentID)
 		}
 		c := *reg
@@ -76,10 +78,11 @@ func (r *Registry) Register(reg *Registration) (bool, error) {
 	if err := r.store.Put(&c); err != nil {
 		return false, err
 	}
-	a := newAgent(&c, r.opts)
+	a := newAgent(&c, r.opts, StateAwake)
 	r.agents[c.AgentID] = a
 	r.indexLocked(a, &c)
-	slog.Info("agent registered", "agent_id", c.AgentID, "task_queue", c.TaskQueue)
+	a.start()
+	slog.Info("agent registered", "agent_id", c.AgentID, "task_queue", c.TaskQueue, "lifecycle_workflow", c.Lifecycle.WorkflowID)
 	return true, nil
 }
 
@@ -101,8 +104,8 @@ func (r *Registry) unindexLocked(a *Agent, reg *Registration) {
 	}
 }
 
-// Deregister removes the agent: its credential stops working and its state
-// is deleted. Unknown agents are not an error.
+// Deregister stops the agent's upstream polls, answers held worker polls
+// empty, and deletes its state. Unknown agents are not an error.
 func (r *Registry) Deregister(agentID string) error {
 	r.mu.Lock()
 	a, ok := r.agents[agentID]
@@ -113,6 +116,7 @@ func (r *Registry) Deregister(agentID string) error {
 	err := r.store.Delete(agentID)
 	r.mu.Unlock()
 	if ok {
+		a.stop()
 		slog.Info("agent deregistered", "agent_id", agentID)
 	}
 	return err
@@ -144,28 +148,67 @@ func (r *Registry) Len() int {
 	return len(r.agents)
 }
 
-// Restore loads registrations from the store.
-func (r *Registry) Restore(context.Context) error {
+// Restore loads registrations from the store and recovers each sandbox's
+// state with the sandbox-state query: running → AWAKE, suspended → SUSPENDED.
+func (r *Registry) Restore(ctx context.Context) error {
 	regs, err := r.store.List()
 	if err != nil {
 		return err
 	}
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 32)
+	states := make([]State, len(regs))
+	for i, reg := range regs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			states[i] = StateAwake
+			if r.opts.Lifecycle == nil {
+				return
+			}
+			qctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			st, err := r.opts.Lifecycle.State(qctx, reg.Lifecycle)
+			if err != nil {
+				// Awake is the safe guess: a worker that is in fact frozen
+				// never polls, and the silent-worker check cycles it.
+				slog.Warn("restore: lifecycle state query failed; assuming awake", "agent_id", reg.AgentID, "error", err)
+				return
+			}
+			switch st {
+			case SandboxSuspended:
+				states[i] = StateSuspended
+			case SandboxGone:
+				// Nothing to deliver to; the host deregisters the agent.
+				slog.Warn("restore: sandbox is gone; keeping the agent suspended until it is deregistered", "agent_id", reg.AgentID)
+				states[i] = StateSuspended
+			}
+		}()
+	}
+	wg.Wait()
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for _, reg := range regs {
+	for i, reg := range regs {
 		if _, ok := r.agents[reg.AgentID]; ok {
 			continue
 		}
-		a := newAgent(reg, r.opts)
+		a := newAgent(reg, r.opts, states[i])
 		r.agents[reg.AgentID] = a
 		r.indexLocked(a, reg)
+		a.start()
 	}
 	slog.Info("restored agents", "count", len(regs))
 	return nil
 }
 
-// Close releases the registry (the store keeps the agents).
-func (r *Registry) Close() {}
+// Close stops all agents (the store keeps them).
+func (r *Registry) Close() {
+	for _, a := range r.List() {
+		a.stop()
+	}
+}
 
 func identityFor(a *Agent) auth.Identity {
 	reg := a.Registration()

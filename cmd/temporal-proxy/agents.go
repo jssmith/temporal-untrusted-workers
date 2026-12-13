@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -14,18 +16,20 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"go.temporal.io/api/workflowservice/v1"
+	"go.temporal.io/sdk/client"
 
 	"github.com/02strich/temporal-untrusted-workers/internal/admin"
 	"github.com/02strich/temporal-untrusted-workers/internal/agents"
 	"github.com/02strich/temporal-untrusted-workers/internal/auth"
 	"github.com/02strich/temporal-untrusted-workers/internal/config"
 	"github.com/02strich/temporal-untrusted-workers/internal/proxy"
+	"github.com/02strich/temporal-untrusted-workers/internal/tokencache"
 )
 
-// setupAgents wires live agent registration: the registry (a second
-// authenticator, ahead of fileAuth, which may be nil), the admin API with
-// /metrics, and the agents' command policy.
-func setupAgents(ctx context.Context, cfg config.Config, fileAuth auth.Authenticator) (*agents.Registry, auth.Authenticator, proxy.InterceptorOptions, func(), error) {
+// setupAgents wires live registration, proxy-side polling and wake/idle.
+// fileAuth (may be nil) keeps serving identities from the static auth file.
+func setupAgents(ctx context.Context, cfg config.Config, up workflowservice.WorkflowServiceClient, cache tokencache.Store, fileAuth auth.Authenticator) (*agents.Registry, auth.Authenticator, proxy.InterceptorOptions, func(), error) {
 	fail := func(err error) (*agents.Registry, auth.Authenticator, proxy.InterceptorOptions, func(), error) {
 		return nil, nil, proxy.InterceptorOptions{}, nil, err
 	}
@@ -43,12 +47,35 @@ func setupAgents(ctx context.Context, cfg config.Config, fileAuth auth.Authentic
 		return fail(err)
 	}
 
+	tc, err := dialLifecycleClient(cfg.Upstream)
+	if err != nil {
+		store.Close()
+		return fail(fmt.Errorf("dialing lifecycle client: %w", err))
+	}
+
 	promReg := prometheus.NewRegistry()
 	promReg.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 	metrics := agents.NewMetrics(promReg)
 
-	registry := agents.NewRegistry(store, agents.Options{Metrics: metrics})
+	var lifecycle agents.Lifecycle = &agents.TemporalLifecycle{Client: tc}
+	if os.Getenv("TEMPORAL_PROXY_TEST_NOOP_LIFECYCLE") == "1" {
+		// Test only (proxy soak tests): suspend/resume succeed without calling
+		// the lifecycle workflow, so agents without sandboxes reach SUSPENDED.
+		slog.Warn("TEMPORAL_PROXY_TEST_NOOP_LIFECYCLE=1: sandbox lifecycle calls are NOT made")
+		lifecycle = agents.NoopLifecycle{}
+	}
+	registry := agents.NewRegistry(store, agents.Options{
+		Upstream:            up,
+		Lifecycle:           lifecycle,
+		Tokens:              cache,
+		Metrics:             metrics,
+		DefaultIdleTimeout:  cfg.Agents.DefaultIdleTimeout,
+		WorkerPollTimeout:   cfg.Agents.WorkerPollTimeout,
+		MaxHeldPolls:        cfg.Agents.MaxHeldPolls,
+		WorkerSilentTimeout: cfg.Agents.WorkerSilentTimeout,
+	})
 	if err := registry.Restore(ctx); err != nil {
+		tc.Close()
 		store.Close()
 		return fail(fmt.Errorf("restoring agents: %w", err))
 	}
@@ -70,6 +97,7 @@ func setupAgents(ctx context.Context, cfg config.Config, fileAuth auth.Authentic
 	ln, err := net.Listen("tcp", cfg.Agents.AdminListenAddr)
 	if err != nil {
 		registry.Close()
+		tc.Close()
 		store.Close()
 		return fail(fmt.Errorf("admin listen: %w", err))
 	}
@@ -79,11 +107,13 @@ func setupAgents(ctx context.Context, cfg config.Config, fileAuth auth.Authentic
 			slog.Error("admin server", "error", err)
 		}
 	}()
+
 	shutdown := func() {
 		sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		srv.Shutdown(sctx)
 		registry.Close()
+		tc.Close()
 		store.Close()
 	}
 	var policy agents.CommandValidator = agents.AgentPolicy{}
@@ -93,4 +123,38 @@ func setupAgents(ctx context.Context, cfg config.Config, fileAuth auth.Authentic
 	}
 	validator := agents.Chain{agents.LogCommands{}, policy}
 	return registry, chain, proxy.InterceptorOptions{Agents: registry, Metrics: metrics, Validator: validator}, shutdown, nil
+}
+
+// dialLifecycleClient builds the proxy's trusted SDK client for the
+// sandbox-suspend / sandbox-resume updates, from the upstream settings.
+func dialLifecycleClient(u config.UpstreamConfig) (client.Client, error) {
+	opts := client.Options{
+		HostPort:  u.Addr,
+		Namespace: envOr("TEMPORAL_PROXY_LIFECYCLE_NAMESPACE", "default"),
+		Logger:    nil,
+	}
+	if u.AuthMode == config.AuthModeAPIKey {
+		opts.Credentials = client.NewAPIKeyStaticCredentials(u.APIKey)
+	}
+	if u.TLSMode == config.TLSModeTLS {
+		tcfg := &tls.Config{ServerName: u.TLSServerName, InsecureSkipVerify: u.TLSSkipVerify} //nolint:gosec // explicit opt-in
+		if u.TLSCAFile != "" {
+			pem, err := os.ReadFile(u.TLSCAFile)
+			if err != nil {
+				return nil, err
+			}
+			pool := x509.NewCertPool()
+			pool.AppendCertsFromPEM(pem)
+			tcfg.RootCAs = pool
+		}
+		opts.ConnectionOptions.TLS = tcfg
+	}
+	return client.DialContext(context.Background(), opts)
+}
+
+func envOr(k, d string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return d
 }

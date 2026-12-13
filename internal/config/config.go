@@ -88,8 +88,8 @@ type Config struct {
 	TokenCacheMaxSize int
 	Valkey            ValkeyConfig
 
-	// Agents configures live registration of agents. Disabled when
-	// AdminListenAddr is empty.
+	// Agents configures live registration of agents, proxy-side polling and
+	// wake/idle. Disabled when AdminListenAddr is empty.
 	Agents AgentsConfig
 
 	LogLevel string
@@ -101,7 +101,8 @@ const (
 	AgentAuthSubstrateJWT = "substrate-jwt"
 )
 
-// AgentsConfig configures live agent registration.
+// AgentsConfig configures live agent registration, proxy-side polling and
+// wake/idle.
 type AgentsConfig struct {
 	AdminListenAddr string
 	AdminTokenFile  string
@@ -113,6 +114,13 @@ type AgentsConfig struct {
 	// PolicyMode is "enforce" (default) or "audit": log what the agent
 	// command policy would deny and forward it anyway (never in production).
 	PolicyMode string
+	// Wake/idle: see agents.Options.
+	DefaultIdleTimeout time.Duration
+	WorkerPollTimeout  time.Duration
+	MaxHeldPolls       int
+	// WorkerSilentTimeout: an awake agent with work waiting whose worker has
+	// not polled for this long is treated as a dead sandbox and cycled.
+	WorkerSilentTimeout time.Duration
 }
 
 // Enabled reports whether live agent registration is on.
@@ -165,6 +173,20 @@ func Load() (Config, error) {
 	}
 
 	var errs []error
+	var err error
+
+	if cfg.Agents.DefaultIdleTimeout, err = getEnvDuration("TEMPORAL_PROXY_DEFAULT_IDLE_TIMEOUT", 60*time.Second); err != nil {
+		errs = append(errs, err)
+	}
+	if cfg.Agents.WorkerPollTimeout, err = getEnvDuration("TEMPORAL_PROXY_WORKER_POLL_TIMEOUT", 60*time.Second); err != nil {
+		errs = append(errs, err)
+	}
+	if cfg.Agents.MaxHeldPolls, err = getEnvInt("TEMPORAL_PROXY_MAX_HELD_POLLS", 10); err != nil {
+		errs = append(errs, err)
+	}
+	if cfg.Agents.WorkerSilentTimeout, err = getEnvDuration("TEMPORAL_PROXY_WORKER_SILENT_TIMEOUT", 2*time.Minute); err != nil {
+		errs = append(errs, err)
+	}
 
 	skipVerify, err := getEnvBool("TEMPORAL_PROXY_UPSTREAM_TLS_SKIP_VERIFY", false)
 	if err != nil {

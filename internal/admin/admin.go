@@ -1,5 +1,5 @@
 // Package admin serves the agent-registration API that only the trusted
-// agent host can reach. It listens on its own port, separate from the
+// agent-host worker can reach. It listens on its own port, separate from the
 // worker-facing gRPC listener, and requires its own bearer token.
 //
 //	POST   /v1/agents        RegisterAgent  (idempotent on agent_id)
@@ -17,6 +17,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 
@@ -25,16 +26,21 @@ import (
 
 // RegisterRequest is the RegisterAgent body. Durations are seconds.
 type RegisterRequest struct {
-	AgentID                   string                 `json:"agent_id"`
-	Subject                   string                 `json:"subject,omitempty"`
-	StaticKey                 string                 `json:"static_key,omitempty"`
-	Namespace                 string                 `json:"namespace"`
-	TaskQueue                 string                 `json:"task_queue"`
-	AgentWorkflowID           string                 `json:"agent_workflow_id"`
-	AllowedNexusEndpoints     []string               `json:"allowed_nexus_endpoints"`
-	AllowedActivityTaskQueues []string               `json:"allowed_activity_task_queues,omitempty"`
-	AllowedChildWorkflows     []agents.ChildWorkflow `json:"allowed_child_workflows,omitempty"`
-	AllowedSearchAttributes   []string               `json:"allowed_search_attributes,omitempty"`
+	AgentID   string                 `json:"agent_id"`
+	Subject   string                 `json:"subject,omitempty"`
+	StaticKey string                 `json:"static_key,omitempty"`
+	Namespace string                 `json:"namespace"`
+	TaskQueue string                 `json:"task_queue"`
+	Lifecycle agents.LifecycleTarget `json:"lifecycle"`
+	// SandboxWorkflowID is the older spelling of lifecycle.workflow_id.
+	SandboxWorkflowID          string                 `json:"sandbox_workflow_id,omitempty"`
+	AgentWorkflowID            string                 `json:"agent_workflow_id"`
+	AllowedNexusEndpoints      []string               `json:"allowed_nexus_endpoints"`
+	AllowedActivityTaskQueues  []string               `json:"allowed_activity_task_queues,omitempty"`
+	AllowedChildWorkflows      []agents.ChildWorkflow `json:"allowed_child_workflows,omitempty"`
+	AllowedSearchAttributes    []string               `json:"allowed_search_attributes,omitempty"`
+	IdleTimeoutSeconds         float64                `json:"idle_timeout_seconds,omitempty"`
+	WorkflowTaskTimeoutSeconds float64                `json:"workflow_task_timeout_seconds,omitempty"`
 }
 
 // Handler returns the admin HTTP handler. token is required on the /v1 API.
@@ -59,11 +65,17 @@ func Handler(reg *agents.Registry, token string, metrics http.Handler) http.Hand
 			Subject:                   req.Subject,
 			Namespace:                 req.Namespace,
 			TaskQueue:                 req.TaskQueue,
+			Lifecycle:                 req.Lifecycle,
 			AgentWorkflowID:           req.AgentWorkflowID,
 			AllowedNexusEndpoints:     req.AllowedNexusEndpoints,
 			AllowedActivityTaskQueues: req.AllowedActivityTaskQueues,
 			AllowedChildWorkflows:     req.AllowedChildWorkflows,
 			AllowedSearchAttributes:   req.AllowedSearchAttributes,
+			IdleTimeout:               secs(req.IdleTimeoutSeconds),
+			WorkflowTaskTimeout:       secs(req.WorkflowTaskTimeoutSeconds),
+		}
+		if rg.Lifecycle.WorkflowID == "" {
+			rg.Lifecycle.WorkflowID = req.SandboxWorkflowID
 		}
 		if req.StaticKey != "" {
 			rg.StaticKeyHash = agents.HashKey(req.StaticKey)
@@ -109,6 +121,8 @@ func Handler(reg *agents.Registry, token string, metrics http.Handler) http.Hand
 	mux.Handle("/v1/", requireToken(token, api))
 	return mux
 }
+
+func secs(f float64) time.Duration { return time.Duration(f * float64(time.Second)) }
 
 func requireToken(token string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

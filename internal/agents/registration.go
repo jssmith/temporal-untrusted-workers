@@ -25,6 +25,9 @@ type Registration struct {
 	StaticKeyHash string `json:"static_key_hash,omitempty"`
 	Namespace     string `json:"namespace"`
 	TaskQueue     string `json:"task_queue"`
+	// Lifecycle is the workflow the proxy calls to suspend and resume the
+	// agent's sandbox, and its handler names (see the contract in lifecycle.go).
+	Lifecycle LifecycleTarget `json:"lifecycle"`
 	// AgentWorkflowID is the agent's main workflow; its history is readable
 	// even before the proxy has seen a task of it.
 	AgentWorkflowID       string   `json:"agent_workflow_id"`
@@ -34,7 +37,29 @@ type Registration struct {
 	AllowedActivityTaskQueues []string        `json:"allowed_activity_task_queues,omitempty"`
 	AllowedChildWorkflows     []ChildWorkflow `json:"allowed_child_workflows,omitempty"`
 	AllowedSearchAttributes   []string        `json:"allowed_search_attributes,omitempty"`
-	CreatedAt                 time.Time       `json:"created_at"`
+	IdleTimeout               time.Duration   `json:"idle_timeout"`
+	// WorkflowTaskTimeout of the agent workflow (start-to-close). The proxy
+	// uses it to expire tasks it handed out and never saw answered.
+	WorkflowTaskTimeout time.Duration `json:"workflow_task_timeout"`
+	CreatedAt           time.Time     `json:"created_at"`
+}
+
+// UnmarshalJSON also reads records stored before the lifecycle target existed
+// (top-level sandbox_workflow_id).
+func (r *Registration) UnmarshalJSON(b []byte) error {
+	type plain Registration
+	var v struct {
+		plain
+		LegacySandboxWorkflowID string `json:"sandbox_workflow_id"`
+	}
+	if err := json.Unmarshal(b, &v); err != nil {
+		return err
+	}
+	*r = Registration(v.plain)
+	if r.Lifecycle.WorkflowID == "" {
+		r.Lifecycle.WorkflowID = v.LegacySandboxWorkflowID
+	}
+	return nil
 }
 
 // HashKey returns the stored form of a static key.
@@ -79,6 +104,8 @@ func (r *Registration) Validate() error {
 		return errors.New("namespace is required")
 	case r.TaskQueue == "":
 		return errors.New("task_queue is required")
+	case r.Lifecycle.WorkflowID == "":
+		return errors.New("lifecycle.workflow_id is required")
 	case r.AgentWorkflowID == "":
 		return errors.New("agent_workflow_id is required")
 	case (r.Subject == "") == (r.StaticKeyHash == ""):

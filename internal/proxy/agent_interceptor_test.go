@@ -3,6 +3,7 @@ package proxy
 import (
 	"context"
 	"testing"
+	"time"
 
 	commandpb "go.temporal.io/api/command/v1"
 	commonpb "go.temporal.io/api/common/v1"
@@ -16,13 +17,21 @@ import (
 	"github.com/02strich/temporal-untrusted-workers/internal/tokencache"
 )
 
+type idlePoller struct{}
+
+func (idlePoller) PollWorkflowTaskQueue(ctx context.Context, _ *workflowservice.PollWorkflowTaskQueueRequest, _ ...grpc.CallOption) (*workflowservice.PollWorkflowTaskQueueResponse, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
 func agentSetup(t *testing.T) (grpc.UnaryServerInterceptor, tokencache.Store) {
 	t.Helper()
 	cache := newFakeTokenStore()
-	reg := agents.NewRegistry(agents.NewMemStore(), agents.Options{})
+	reg := agents.NewRegistry(agents.NewMemStore(), agents.Options{Upstream: idlePoller{}, Tick: time.Hour})
 	t.Cleanup(reg.Close)
 	if _, err := reg.Register(&agents.Registration{AgentID: "a1", StaticKeyHash: agents.HashKey("agent-key"), Namespace: "default",
-		TaskQueue: "sandbox-1", AgentWorkflowID: "agent-a1", AllowedNexusEndpoints: []string{"human"}}); err != nil {
+		TaskQueue: "sandbox-1", Lifecycle: agents.LifecycleTarget{WorkflowID: "s1"}, AgentWorkflowID: "agent-a1", AllowedNexusEndpoints: []string{"human"},
+		IdleTimeout: time.Hour}); err != nil {
 		t.Fatal(err)
 	}
 	file := &fakeAuthenticator{identities: map[string]auth.Identity{
@@ -94,10 +103,10 @@ func (r *recordingValidator) ValidateCommands(ctx context.Context, cc agents.Com
 // queue), which is what a tool-call verifier (toolpolicy.Caller) needs.
 func TestAgentValidatorGetsContextAndCaller(t *testing.T) {
 	cache := newFakeTokenStore()
-	reg := agents.NewRegistry(agents.NewMemStore(), agents.Options{})
+	reg := agents.NewRegistry(agents.NewMemStore(), agents.Options{Upstream: idlePoller{}, Tick: time.Hour})
 	t.Cleanup(reg.Close)
 	if _, err := reg.Register(&agents.Registration{AgentID: "a1", StaticKeyHash: agents.HashKey("agent-key"), Namespace: "default",
-		TaskQueue: "sandbox-1", AgentWorkflowID: "agent-a1"}); err != nil {
+		TaskQueue: "sandbox-1", Lifecycle: agents.LifecycleTarget{WorkflowID: "s1"}, AgentWorkflowID: "agent-a1", IdleTimeout: time.Hour}); err != nil {
 		t.Fatal(err)
 	}
 	rv := &recordingValidator{}

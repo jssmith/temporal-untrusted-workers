@@ -21,9 +21,10 @@ type Server struct {
 
 	Upstream workflowservice.WorkflowServiceClient
 
-	// Agents, when set, serves identities of registered agents: their
-	// workflow tasks and responses are tracked for the agent's command policy
-	// (the workflow run behind each task, the children it starts).
+	// Agents, when set, serves identities of registered generated agents:
+	// their workflow polls are answered from the proxy's per-agent inbox
+	// instead of being forwarded (the proxy is their only upstream poller),
+	// and their responses feed the wake/idle state machine.
 	Agents *agents.Registry
 }
 
@@ -40,13 +41,10 @@ func (s *Server) agentFor(ctx context.Context) *agents.Agent {
 }
 
 func (s *Server) PollWorkflowTaskQueue(ctx context.Context, req *workflowservice.PollWorkflowTaskQueueRequest) (*workflowservice.PollWorkflowTaskQueueResponse, error) {
-	resp, err := s.Upstream.PollWorkflowTaskQueue(ctx, req)
-	if err == nil {
-		if a := s.agentFor(ctx); a != nil {
-			a.OnWorkflowTask(resp)
-		}
+	if a := s.agentFor(ctx); a != nil {
+		return a.Poll(ctx, req)
 	}
-	return resp, err
+	return s.Upstream.PollWorkflowTaskQueue(ctx, req)
 }
 
 // GetWorkflowExecutionHistory is allowed only for agents, scoped by the
@@ -76,7 +74,8 @@ func (s *Server) RespondWorkflowTaskCompleted(ctx context.Context, req *workflow
 		if err == nil {
 			a.OnRespondCompleted(req, resp)
 		} else {
-			// The token is spent either way (or will time out).
+			// The token is spent either way (or will time out); stop
+			// counting it as outstanding so idle detection is not blocked.
 			a.OnRespondFailed(req.GetTaskToken())
 		}
 	}
@@ -137,6 +136,9 @@ func (s *Server) DescribeNamespace(ctx context.Context, req *workflowservice.Des
 }
 
 func (s *Server) ShutdownWorker(ctx context.Context, req *workflowservice.ShutdownWorkerRequest) (*workflowservice.ShutdownWorkerResponse, error) {
+	if a := s.agentFor(ctx); a != nil {
+		a.OnShutdownWorker(req.GetStickyTaskQueue())
+	}
 	return s.Upstream.ShutdownWorker(ctx, req)
 }
 

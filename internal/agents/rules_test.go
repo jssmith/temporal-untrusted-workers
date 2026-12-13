@@ -151,7 +151,7 @@ func TestAgentPolicyTable(t *testing.T) {
 
 // The proxy records children from accepted start-child commands.
 func TestAgentTracksChildren(t *testing.T) {
-	_, a := setup(t)
+	_, a, _ := setup(t, &fakeLifecycle{suspendGate: make(chan struct{})})
 	if a.IsChild("c1") {
 		t.Fatal("unknown child")
 	}
@@ -190,7 +190,7 @@ func TestAuditOnlyForwardsWhatPolicyDenies(t *testing.T) {
 }
 
 func TestWorkflowForTokenComesFromDeliveredTask(t *testing.T) {
-	_, a := setup(t)
+	_, a, _ := setup(t, &fakeLifecycle{suspendGate: make(chan struct{})})
 	a.mu.Lock()
 	a.markOutstandingLocked(&workflowservice.PollWorkflowTaskQueueResponse{
 		TaskToken:         []byte("tok"),
