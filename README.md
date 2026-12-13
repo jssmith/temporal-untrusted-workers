@@ -119,6 +119,65 @@ then tried against the `keys` table, so workers outside Substrate keep their API
 
 ---
 
+## Registered agents (optional)
+
+An agent host can register agents at runtime instead of listing them in the auth file. Each agent is
+one sandboxed worker on its own task queue. This is off unless `TEMPORAL_PROXY_ADMIN_LISTEN_ADDR` is
+set.
+
+**The admin API** listens on its own address and requires the bearer token in
+`TEMPORAL_PROXY_ADMIN_TOKEN_FILE`. Only the trusted agent host should reach it.
+
+| Method | Path | |
+|--------|------|-|
+| `POST` | `/v1/agents` | Register (idempotent on `agent_id`; 201 when new, 200 when updated, 409 if the queue or workflow ID changes) |
+| `GET` | `/v1/agents`, `/v1/agents/{id}` | List, get (registration and counters) |
+| `DELETE` | `/v1/agents/{id}` | Deregister (unknown IDs are not an error) |
+| `GET` | `/metrics`, `/healthz` | Prometheus metrics and liveness (no token) |
+
+```json
+{
+  "agent_id": "a1",
+  "static_key": "per-agent-secret",
+  "namespace": "default",
+  "task_queue": "sandbox-a1",
+  "agent_workflow_id": "agent-a1",
+  "allowed_nexus_endpoints": ["human"],
+  "allowed_activity_task_queues": ["agent-tools"],
+  "allowed_child_workflows": [{"workflow_type": "SubAgent", "task_queue": "agent-children"}],
+  "allowed_search_attributes": ["SessionTitle"]
+}
+```
+
+- **Credential:** exactly one of `static_key` (stored as its sha256) or `subject`, a Substrate actor
+  subject (`actor/<atespace>/<name>`) when `TEMPORAL_PROXY_AGENT_AUTH_MODE=substrate-jwt`.
+- **Persistence:** registrations survive restarts in a bbolt file (`TEMPORAL_PROXY_STORE_PATH`).
+- **Authentication:** the registry is tried first, then the auth file's authenticator.
+
+**What an agent identity may do.** It gets a narrower RPC allowlist: workflow polls and responses,
+plus `GetWorkflowExecutionHistory` for its own workflows. Activities and Nexus handlers run on
+trusted workers. In place of the task-queue check on commands, each `RespondWorkflowTaskCompleted`
+goes through the agent's command policy:
+
+| Command | Allowed when |
+|---------|--------------|
+| `ScheduleNexusOperation` | the endpoint is in `allowed_nexus_endpoints` |
+| `ScheduleActivityTask` | the task queue is in `allowed_activity_task_queues` (never the sandbox's own queue) |
+| `StartChildWorkflowExecution` | type and queue are in `allowed_child_workflows` (no queue = the agent's own), same namespace |
+| `SignalExternal…`, `RequestCancelExternal…` | the target is one of the agent's children |
+| `UpsertWorkflowSearchAttributes` (and search attributes on children and continue-as-new) | every key is in `allowed_search_attributes` |
+| `ContinueAsNewWorkflowExecution` | same task queue and workflow type |
+| timers, markers, memo, cancels of its own work, completion, protocol messages | always |
+| anything else | never |
+
+Empty lists allow only Nexus operations on `allowed_nexus_endpoints`. The policy is a
+`CommandValidator`. Further validators, such as a tool-call verifier, can follow it in a chain: they
+get the request context and the caller, including the workflow run.
+`TEMPORAL_PROXY_AGENT_POLICY_MODE=audit` logs what the policy would deny and forwards it anyway. Use
+it to find the commands a new agent emits, never in production.
+
+---
+
 ## Configuration (proxy)
 
 All configuration is via environment variables (`internal/config/config.go`).
@@ -163,6 +222,16 @@ All configuration is via environment variables (`internal/config/config.go`).
 | `TEMPORAL_PROXY_VALKEY_READ_TIMEOUT` | `2s` | Valkey read operation timeout. |
 | `TEMPORAL_PROXY_VALKEY_WRITE_TIMEOUT` | `2s` | Valkey write operation timeout. |
 | `TEMPORAL_PROXY_LOG_LEVEL` | `info` | `debug` / `info` / `warn` / `error`. Action logs are at `info`. |
+
+### Registered agents
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `TEMPORAL_PROXY_ADMIN_LISTEN_ADDR` | — | Admin API address. Setting it turns registered agents on; the auth file is then optional. |
+| `TEMPORAL_PROXY_ADMIN_TOKEN_FILE` | — | File holding the admin API bearer token. Required with the admin listener. |
+| `TEMPORAL_PROXY_STORE_PATH` | `proxy.db` | bbolt file for registrations. |
+| `TEMPORAL_PROXY_AGENT_AUTH_MODE` | `static` | `static` (per-agent keys) or `substrate-jwt` (actor subjects; uses `TEMPORAL_PROXY_SUBSTRATE_ISSUER` / `_AUDIENCE`). |
+| `TEMPORAL_PROXY_AGENT_POLICY_MODE` | `enforce` | `enforce` or `audit`. |
 
 ---
 
